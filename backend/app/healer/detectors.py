@@ -44,8 +44,6 @@ from app.healer.findings import (
 from app.rl.checkpoints import get_active_policy_and_checkpoint
 from app.shadow.universe import load_current_universe
 from app.ws.keepalive import (
-    DEFAULT_EXCLUDE,
-    KEEPALIVE_TIMEFRAME,
     KEEPALIVE_TOP_N,
     to_pair,
 )
@@ -315,6 +313,54 @@ def _binance_no_slash_to_slash(sym: str) -> str | None:
     return f"{base}/USDT"
 
 
+def _c3_lane_timeframe() -> str:
+    """The live lane's timeframe, read LATE -- never bound at import.
+
+    THE LATENESS IS THE POINT. This module used to do
+    `from app.ws.keepalive import KEEPALIVE_TIMEFRAME` at module
+    level, which takes a COPY of the value at import time. Once the
+    lane becomes settings-driven, that copy would keep whatever the
+    default was when the healer module loaded, so flipping the lane
+    would move the fleet and leave the watchdog measuring the old
+    one -- the watchdog going blind at the exact moment the system
+    changes most. Reading through the module object defers the lookup
+    to call time.
+    """
+    from app.ws import keepalive
+
+    return keepalive.KEEPALIVE_TIMEFRAME
+
+
+def _c3_singleton_pairs() -> set[tuple[str, str]]:
+    """``DEFAULT_EXCLUDE``'s symbols, retimed onto the CONFIGURED lane.
+
+    `DEFAULT_EXCLUDE` is `{('BTC/USDT', '1h')}` -- the symbol the
+    fleet hands to the live_worker singleton, with the timeframe
+    written in. Its whole job in C3 is to keep the singleton expected
+    on the rare day BTC drops out of the top-20 and the fleet slice
+    stops covering it.
+
+    AT 15m THAT PROTECTION INVERTS INTO A BLIND SPOT, and it was
+    measured before being fixed: with the lane at 15m and
+    BTC/USDT/15m sitting 7200s stale against a 1800s threshold (4x
+    over), the detector returned ZERO findings -- even with
+    `KEEPALIVE_TIMEFRAME` forcibly patched to '15m', the most
+    favourable reading of the old code. The pair it expected,
+    ('BTC/USDT', '1h'), is one nothing produces any more, so the real
+    pair fell outside `expected_pairs` and the scan's
+    not-in-expected `continue` skipped it.
+
+    The same constant caused both failure modes: silence on the pair
+    that exists, and a permanent false positive on the 1h fossil that
+    nothing will refresh. Only the SYMBOLS are taken from the
+    frozenset; the timeframe comes from the lane.
+    """
+    from app.ws.keepalive import DEFAULT_EXCLUDE
+
+    tf = _c3_lane_timeframe()
+    return {(sym, tf) for sym, _tf_at_definition in DEFAULT_EXCLUDE}
+
+
 async def _load_expected_prediction_pairs(
     session: AsyncSession,
 ) -> set[tuple[str, str]]:
@@ -331,14 +377,18 @@ async def _load_expected_prediction_pairs(
 
     Composition:
       * Fleet (ws_keepalive_task): top-``KEEPALIVE_TOP_N`` universe
-        symbols on ``KEEPALIVE_TIMEFRAME`` = 20 × 1h = 20 pairs, minus
-        ``DEFAULT_EXCLUDE`` (BTC/USDT/1h — handled by live_worker).
+        symbols on the CONFIGURED lane timeframe = 20 pairs, one
+        per symbol at whatever timeframe the lane runs -- NOT
+        hardcoded 1h, which is what made this model silent at 15m.
+        Minus the singleton's symbols (``DEFAULT_EXCLUDE``,
+        BTC/USDT, handled by live_worker).
       * Singleton (live_worker): the pairs the fleet excludes. Adding
         them back ensures BTC is expected even on the (rare) day it
         drops out of top-20 by rank — the singleton runs on it
         regardless.
 
-    Result: `(fleet_pairs) ∪ DEFAULT_EXCLUDE`. When BTC is in top-20
+    Result: `(fleet_pairs) ∪ _c3_singleton_pairs()`, the latter being
+    DEFAULT_EXCLUDE's symbols at the lane's timeframe. When BTC is in top-20
     (usually rank 1), that's exactly ``KEEPALIVE_TOP_N`` pairs; when
     BTC drops out, it's ``KEEPALIVE_TOP_N + |DEFAULT_EXCLUDE|``.
 
@@ -367,15 +417,16 @@ async def _load_expected_prediction_pairs(
 
     # Fleet slice — imports KEEPALIVE_TOP_N so any future retune of the
     # cap flows here automatically (one source of truth).
+    lane_tf = _c3_lane_timeframe()
     fleet_pairs: set[tuple[str, str]] = {
-        (to_pair(e.symbol), KEEPALIVE_TIMEFRAME)
+        (to_pair(e.symbol), lane_tf)
         for e in entries[:KEEPALIVE_TOP_N]
     }
     # Union with DEFAULT_EXCLUDE (the singleton's pairs) — fleet's
     # excluded set IS the singleton's covered set by construction, so
     # this restores the singleton's expectation without hard-coding
     # BTC/USDT/1h in a second place.
-    return fleet_pairs | set(DEFAULT_EXCLUDE)
+    return fleet_pairs | _c3_singleton_pairs()
 
 
 async def detect_per_symbol_prediction_freshness(

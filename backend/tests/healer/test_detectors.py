@@ -18,6 +18,7 @@ import sqlalchemy as sa
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.healer import detectors as detectors_mod
+from app.ws import keepalive as keepalive_mod
 from app.healer.detectors import (
     detect_blocked_rate_anomaly,
     detect_dispatch_error_rate,
@@ -1185,3 +1186,191 @@ async def test_c6_inactive_row_present_no_finding() -> None:
 
     findings = await detect_rl_checkpoint_load_health(factory)
     assert findings == []
+
+
+# ---- C3 at 15m: the singleton's coverage must follow the lane ----------
+#
+# STEP 0 of the 2026-11-14 15m-lane work order. The point of these tests
+# is not that the fix works -- it is that the FAILURE WAS SEEN FIRST.
+# Both were run against the pre-fix detector and both went red; the
+# silence one is the dangerous half, because a capacity model that has
+# never been observed wrong at 15m is not evidence.
+
+
+async def _c3_singleton_dropped_out_at_15m():
+    """Universe of 20 non-BTC symbols; BTC/USDT/15m exists and is STALE.
+
+    This is the exact condition `DEFAULT_EXCLUDE` exists to cover: the
+    fleet does not carry BTC (it is excluded), the singleton does, and
+    on the rare day BTC falls out of the top-20 the fleet slice stops
+    covering it too. At 1h the hardcoded ("BTC/USDT", "1h") catches it.
+    At 15m that constant names a pair nothing produces, so the
+    singleton's real pair falls outside `expected_pairs` and the
+    `continue` in the scan skips it -- silently.
+
+    Staleness is hand-derived, not eyeballed: the 15m threshold is
+    _TF_SECONDS["15m"] * C3_TIMEFRAME_MULTIPLIER = 900 * 2 = 1800s, so
+    a 2-hour-old bar is 7200s, 4x over. The fleet symbol is 5 minutes
+    old = 300s, well under, so exactly one pair is stale and the
+    universe-stall branch (which needs a majority stale) cannot fire.
+    """
+    alts = [f"ALT{i}USDT" for i in range(20)]
+    engine = await _mk_predictions_engine(seed_universe=alts)
+    factory = async_sessionmaker(engine, expire_on_commit=False)
+    now = datetime.now(timezone.utc)
+    async with factory() as s:
+        await s.execute(sa.text(
+            "INSERT INTO predictions "
+            "(symbol, timeframe, ts, direction, final_score, confidence) "
+            "VALUES ('BTC/USDT', '15m', :t, 'LONG', 0.3, 0.6)"
+        ), {"t": (now - timedelta(hours=2)).isoformat()})
+        await s.execute(sa.text(
+            "INSERT INTO predictions "
+            "(symbol, timeframe, ts, direction, final_score, confidence) "
+            "VALUES ('ALT0/USDT', '15m', :t, 'LONG', 0.3, 0.6)"
+        ), {"t": (now - timedelta(minutes=5)).isoformat()})
+        await s.commit()
+    return factory
+
+
+@pytest.mark.asyncio
+async def test_c3_pages_on_a_stale_SINGLETON_at_15m(
+    bypass_c3_boot_grace, monkeypatch,
+) -> None:
+    """The singleton's expected pair must follow the configured lane.
+
+    RAN RED BEFORE THE FIX: the detector returned zero findings while
+    BTC/USDT/15m sat 4x past its staleness threshold, because
+    `expected_pairs` contained ("BTC/USDT", "1h") -- a pair nothing
+    produces at 15m -- and the real pair was skipped by the
+    not-in-expected `continue`.
+    """
+    # PATCHES THE REAL SOURCE, not `_c3_lane_timeframe`. Patching the
+    # helper made two mutants SURVIVE -- hardcoding the helper's body
+    # back to '1h', and making the fleet slice ignore the lane -- both
+    # invisible because the patch replaced the function under test.
+    # Driving the real constant exercises the whole chain: late read
+    # -> lane_tf -> fleet slice -> singleton.
+    monkeypatch.setattr(keepalive_mod, "KEEPALIVE_TIMEFRAME", "15m")
+    factory = await _c3_singleton_dropped_out_at_15m()
+
+    findings = await detect_per_symbol_prediction_freshness(factory)
+
+    assert len(findings) == 1, (
+        "C3 is SILENT about a stale singleton at 15m. The fleet does not "
+        "carry BTC and the top-20 slice no longer does either, so "
+        "DEFAULT_EXCLUDE is the only thing covering it -- and it names "
+        f"the 1h pair. findings={findings}"
+    )
+    sample = findings[0].details["sample"]
+    assert any(
+        i["symbol"] == "BTC/USDT" and i["timeframe"] == "15m" for i in sample
+    ), sample
+    # Hand-derived: 900s * 2 = 1800s threshold, reported as such.
+    btc = next(i for i in sample if i["symbol"] == "BTC/USDT")
+    assert btc["threshold_seconds"] == 1800, btc
+    assert btc["age_seconds"] >= 7000, btc
+
+
+@pytest.mark.asyncio
+async def test_c3_does_not_expect_a_pair_the_lane_cannot_produce(
+    bypass_c3_boot_grace, monkeypatch,
+) -> None:
+    """The mirror: no 1h expectation survives a 15m lane.
+
+    RAN RED BEFORE THE FIX for the opposite reason to its sibling --
+    ("BTC/USDT", "1h") stayed in `expected_pairs`, so a historical 1h
+    row that nothing will ever refresh again reads as permanently
+    stale. Cry-wolf and silence come from the same hardcoded constant,
+    and fixing only the half that pages would leave a standing false
+    positive that trains the operator to ignore C3.
+    """
+    # PATCHES THE REAL SOURCE, not `_c3_lane_timeframe`. Patching the
+    # helper made two mutants SURVIVE -- hardcoding the helper's body
+    # back to '1h', and making the fleet slice ignore the lane -- both
+    # invisible because the patch replaced the function under test.
+    # Driving the real constant exercises the whole chain: late read
+    # -> lane_tf -> fleet slice -> singleton.
+    monkeypatch.setattr(keepalive_mod, "KEEPALIVE_TIMEFRAME", "15m")
+    alts = [f"ALT{i}USDT" for i in range(20)]
+    engine = await _mk_predictions_engine(seed_universe=alts)
+    factory = async_sessionmaker(engine, expire_on_commit=False)
+    now = datetime.now(timezone.utc)
+    async with factory() as s:
+        # A fossil: BTC/USDT/1h from before the flip, never refreshed.
+        await s.execute(sa.text(
+            "INSERT INTO predictions "
+            "(symbol, timeframe, ts, direction, final_score, confidence) "
+            "VALUES ('BTC/USDT', '1h', :t, 'LONG', 0.3, 0.6)"
+        ), {"t": (now - timedelta(days=4)).isoformat()})
+        # Everything the 15m lane is actually expected to produce, fresh.
+        for a in alts:
+            await s.execute(sa.text(
+                "INSERT INTO predictions "
+                "(symbol, timeframe, ts, direction, final_score, confidence) "
+                "VALUES (:sym, '15m', :t, 'LONG', 0.3, 0.6)"
+            ), {"sym": a.replace("USDT", "/USDT"),
+                "t": (now - timedelta(minutes=5)).isoformat()})
+        await s.execute(sa.text(
+            "INSERT INTO predictions "
+            "(symbol, timeframe, ts, direction, final_score, confidence) "
+            "VALUES ('BTC/USDT', '15m', :t, 'LONG', 0.3, 0.6)"
+        ), {"t": (now - timedelta(minutes=5)).isoformat()})
+        await s.commit()
+
+    findings = await detect_per_symbol_prediction_freshness(factory)
+
+    assert findings == [], (
+        "C3 flagged a 1h pair while the lane runs 15m. Nothing produces "
+        "1h any more, so that row can only age -- a permanent false "
+        f"positive. findings={findings}"
+    )
+
+
+@pytest.mark.asyncio
+async def test_c3_pages_on_a_stale_FLEET_symbol_at_15m(
+    bypass_c3_boot_grace, monkeypatch,
+) -> None:
+    """The fleet slice -- the bulk of the capacity model -- must follow the lane.
+
+    ADDED BECAUSE A MUTANT SURVIVED. With only the two singleton tests,
+    making the fleet slice build its pairs at a hardcoded '1h' changed
+    nothing observable: the 15m rows fell out of `expected_pairs` and
+    were skipped, and both tests asserted only on BTC. A capacity model
+    whose 20-symbol bulk is unmonitored is the original failure wearing
+    a different timeframe.
+
+    Hand-derived: the 15m threshold is 900 * 2 = 1800s; the stale symbol
+    is 2h = 7200s (4x over) and the other nineteen are 5min = 300s, so
+    exactly one of twenty pairs is stale -- a per_symbol_drop, below the
+    universe-stall ratio.
+    """
+    monkeypatch.setattr(keepalive_mod, "KEEPALIVE_TIMEFRAME", "15m")
+    alts = [f"ALT{i}USDT" for i in range(20)]
+    engine = await _mk_predictions_engine(seed_universe=alts)
+    factory = async_sessionmaker(engine, expire_on_commit=False)
+    now = datetime.now(timezone.utc)
+    async with factory() as s:
+        for i, a in enumerate(alts):
+            age = timedelta(hours=2) if i == 0 else timedelta(minutes=5)
+            await s.execute(sa.text(
+                "INSERT INTO predictions "
+                "(symbol, timeframe, ts, direction, final_score, confidence) "
+                "VALUES (:sym, '15m', :t, 'LONG', 0.3, 0.6)"
+            ), {"sym": a.replace("USDT", "/USDT"),
+                "t": (now - age).isoformat()})
+        await s.commit()
+
+    findings = await detect_per_symbol_prediction_freshness(factory)
+
+    assert len(findings) == 1, (
+        "C3 is silent about a stale FLEET symbol at 15m -- the 20-symbol "
+        f"bulk of the capacity model is unmonitored. findings={findings}"
+    )
+    assert findings[0].details["class"] == "per_symbol_drop"
+    sample = findings[0].details["sample"]
+    assert any(
+        i["symbol"] == "ALT0/USDT" and i["timeframe"] == "15m" for i in sample
+    ), sample
+    stale = next(i for i in sample if i["symbol"] == "ALT0/USDT")
+    assert stale["threshold_seconds"] == 1800, stale
