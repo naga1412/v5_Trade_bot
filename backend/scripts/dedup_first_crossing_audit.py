@@ -90,6 +90,7 @@ async def main() -> int:
 
     from app.data.bar_fetch import UnresolvedMarket, fetch_bars_by_symbol
     from app.db.session import get_session_factory
+    from app.shadow.cohort_cache import refresh_futures_only_cache
 
     now = dt.datetime.now(dt.timezone.utc)
     print("=" * 74)
@@ -101,6 +102,34 @@ async def main() -> int:
           "same (symbol, direction) -- the gate's own query")
     print("prices         : Binance klines via the deployed resolver "
           "(ohlcv table is EMPTY; ghost_* is a forecast)")
+    print()
+
+    # THE CACHES MUST BE WARMED EXPLICITLY, and the first run of this
+    # script is why. `docker compose exec -T backend python -` starts a
+    # FRESH interpreter inside the container -- it does not attach to the
+    # running app -- so `app.shadow.cohort_cache`'s module-level sets are
+    # all None and `futures_only_refresh` has never run in this process.
+    # Every one of 101 symbols raised UnresolvedMarket and the audit
+    # reported `priced=0`.
+    #
+    # That it reported ZERO PRICED rather than "no symbol moved" is the
+    # only reason the bug was visible. Had unpriced events defaulted to a
+    # 0% move, the audit would have concluded "dedup suppresses nothing
+    # that had moved" -- the exact wrong answer, delivered confidently.
+    # Counting the excluded population is what made it fail loudly.
+    #
+    # Calling the DEPLOYED refresher rather than fetching listings here:
+    # it populates all the cache sets from the deployed
+    # fetch_market_listings_full, so routing still goes through the real
+    # resolver on real listing data.
+    async with httpx.AsyncClient(timeout=httpx.Timeout(30.0)) as warm_http:
+        warmed = await refresh_futures_only_cache(warm_http)
+    if warmed is None:
+        print("FATAL: could not warm the listing caches -- every symbol "
+              "would be UnresolvedMarket and section (a) would be empty. "
+              "Not proceeding with an audit that cannot price anything.")
+        return 1
+    print(f"listing caches warmed: {len(warmed)} futures-only symbols")
     print()
 
     session_factory = get_session_factory()
