@@ -245,6 +245,7 @@ async def main() -> int:
     detail_checked = 0
     detail_disagree = 0
     worst: list[tuple[float, float, str, str, str]] = []
+    signed_by_sym: list[tuple[float, str]] = []
 
     for r in rows:
         if r.last_sent_at is None:
@@ -307,6 +308,7 @@ async def main() -> int:
                         new_episode_moved[c] += 1
 
         if move_abs is not None:
+            signed_by_sym.append((move_signed, r.symbol))
             worst.append((move_abs, gap, r.symbol, r.direction or "?",
                           r.created_at.isoformat(timespec="minutes")))
 
@@ -338,6 +340,59 @@ async def main() -> int:
             n = moved_counts[c]
             print(f"    >= {c:>4.1f}% : {n:5d}  "
                   f"({100.0*n/len(moves_abs):5.1f}% of priced)")
+
+        # THE SIGN IS THE WHOLE INTERPRETATION, and it is not optional.
+        # "The price moved 4%" is evidence of a NEW move only if it moved
+        # AGAINST the signal and then re-crossed -- a pullback and a fresh
+        # setup. If it moved WITH the signal, the move was already running
+        # and a new card is a LATER, WORSE entry on the same move, which
+        # is a chase that the gate arguably SHOULD suppress. Reporting
+        # |move| alone cannot tell those apart and would let a chase be
+        # read as a silenced opportunity.
+        against = [m for m in moves_signed if m < 0]
+        with_dir = [m for m in moves_signed if m >= 0]
+        print()
+        print("  SPLIT BY SIGN (relative to the signal's own direction):")
+        print(f"    WITH the signal (already running -> a CHASE) : "
+              f"{len(with_dir):5d} ({100.0*len(with_dir)/len(moves_signed):5.1f}%)")
+        print(f"    AGAINST it (pullback -> a GENUINELY NEW setup): "
+              f"{len(against):5d} ({100.0*len(against)/len(moves_signed):5.1f}%)")
+        if against:
+            av = [abs(m) for m in against]
+            print(f"      against-move |%|  median={_pct(av,0.5):.2f}  "
+                  f"p90={_pct(av,0.9):.2f}  max={max(av):.2f}")
+            for c in MOVE_CUTS:
+                n = sum(1 for m in av if m >= c)
+                print(f"      pulled back >= {c:>4.1f}% then re-crossed : "
+                      f"{n:5d} ({100.0*n/len(moves_signed):5.1f}% of priced)")
+
+        # SYMBOL CONCENTRATION. The universe self-selects newly-listed
+        # meme coins, so a handful of pump days can carry a tail figure.
+        # A share that collapses once the top symbols are removed is a
+        # property of those symbols, not of the gate.
+        print()
+        print("  CONCENTRATION of the >=2% set:")
+        big = [(m, sym) for m, sym in signed_by_sym if abs(m) >= 2.0]
+        bysym: dict[str, int] = {}
+        for _m, sym in big:
+            bysym[sym] = bysym.get(sym, 0) + 1
+        top = sorted(bysym.items(), key=lambda kv: -kv[1])[:5]
+        print(f"    {len(big)} events across {len(bysym)} symbols")
+        for sym, n in top:
+            print(f"      {sym:<16} {n:4d} ({100.0*n/max(1,len(big)):4.1f}%)")
+        top5 = sum(n for _s, n in top)
+        print(f"    top-5 symbols = {top5} of {len(big)} "
+              f"({100.0*top5/max(1,len(big)):.1f}%)")
+        excl = {s for s, _ in top}
+        rest = [m for m, sym in signed_by_sym if sym not in excl]
+        if rest:
+            ra = [abs(m) for m in rest]
+            print(f"    EXCLUDING those 5 symbols: n={len(rest)}, "
+                  f"|move| median={_pct(ra,0.5):.2f}, "
+                  f">=2%: {sum(1 for v in ra if v>=2.0)} "
+                  f"({100.0*sum(1 for v in ra if v>=2.0)/len(rest):.1f}%), "
+                  f">=4%: {sum(1 for v in ra if v>=4.0)} "
+                  f"({100.0*sum(1 for v in ra if v>=4.0)/len(rest):.1f}%)")
 
     print()
     print("-" * 74)
