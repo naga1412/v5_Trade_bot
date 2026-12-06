@@ -54,11 +54,31 @@ log = logging.getLogger(__name__)
 C1_HOURLY_RATE_LIMIT: int = 5
 C2_UNIVERSE_QUIET_LOOKBACK_MINUTES: int = 60
 C3_TIMEFRAME_MULTIPLIER: int = 2
+# C3 close-to-write slack (2026-12-06). predictions.ts is the bar OPEN, so
+# a healthy pair's newest bar-open reaches exactly 2 bars old at the
+# instant the next bar CLOSES -- before that bar's row exists. With no
+# slack every pair is "stale" for the write latency after every close,
+# and a healer tick landing there warns about pairs that are on time.
+# Measured on prod, 14 days to 2026-12-06 at 1h: 16 C3 warnings were
+# exactly this, every one 57-104s past threshold, at ticks 1-2 min after
+# the hour; the next-smallest margin was 5,754s (a real drop). The last
+# write per close (dispatch_decisions, 7d, 168 closes): p50 55s, p90 78s.
+# 120s removes all 16 and nothing else. At 15m there are 4x the closes,
+# so 4x the false warnings -- on the lane whose C3 output is read as
+# evidence. A pair is still flagged within one bar of a missed write.
+C3_CLOSE_TO_WRITE_SLACK_SECONDS: int = 120
 # C3 boot grace (Phase 0 completion 2026-07-24): suppress C3 until we've
-# been up long enough for at least one candle close on the longest TF
-# we run (currently 1h). Before that, predictions.ts holds pre-boot values
-# and every symbol looks stale → 85 warnings on first tick = cry-wolf.
-C3_BOOT_GRACE_SECONDS: int = 3600 + 300  # 1h + 5min slack
+# been up long enough for one candle close ON THE LANE plus slack. Before
+# that, predictions.ts holds pre-boot values and every symbol looks stale
+# → 85 warnings on first tick = cry-wolf.
+#
+# DERIVED FROM THE LANE since 2026-12-06 (_c3_boot_grace_seconds). It was
+# a fixed 3600 + 300, sized for 1h. At 15m that left C3 blind for 65 min
+# after every container start -- four 15m bars -- and the flip itself IS
+# a container start, so C3 could not see a fleet that failed to spawn
+# until an hour after the flip. One lane bar + this slack: 3900s at 1h
+# (unchanged), 1200s at 15m.
+C3_BOOT_GRACE_SLACK_SECONDS: int = 300
 # C3 severity split (Phase 0 completion): if EVERY symbol/tf pair is
 # stale AND the shadow_worker heartbeat is fresh, the producer is alive
 # but producing nothing — a real silent-drop class not covered by the
@@ -103,6 +123,14 @@ C3_PER_SYMBOL_DROP_REMINDER_SECONDS: int = 6 * 3600  # 6h
 # re-emits on its first stale tick, which is correct (operator should
 # see current state after a deploy, not inherit a pre-restart timer).
 _C3_LAST_PER_SYMBOL_DROP: dict[str, tuple[frozenset[tuple[str, str]], datetime]] = {}
+
+# What the RUNNING healer's C3 saw on its last tick: lane, boot grace,
+# expected-pair count, outcome. Published in the healer heartbeat
+# (runner.py) so a read-back reads the healer's OWN view. Recomputing
+# C3's expected set in a fresh interpreter reads the container's env, not
+# what the running process resolved -- the gap the env-flip rule exists
+# for. Overwritten every tick; empty until the first tick runs.
+_C3_LAST_VIEW: dict[str, object] = {}
 C4_BLOCKED_RATE_THRESHOLD: float = 0.95
 C4_LOOKBACK_HOURS: int = 2
 # C4 min-sample guard (Phase 0 completion): 2/2 = 100% is noise. Require
@@ -427,6 +455,33 @@ def _as_aware(ts: object) -> datetime | None:
     return ts if ts.tzinfo is not None else ts.replace(tzinfo=timezone.utc)
 
 
+def _c3_stale_after_seconds(tf_seconds: int) -> int:
+    """Age of a pair's NEWEST bar-open past which C3 calls it stale.
+
+    Two bars plus the close-to-write slack: the next bar's row is due at
+    2 bars, and lands up to C3_CLOSE_TO_WRITE_SLACK_SECONDS later on a
+    healthy pipeline. Scales with the timeframe -- 1920s at 15m, 7320s
+    at 1h -- so a pair is flagged within one bar of a missed write on any
+    lane.
+    """
+    return tf_seconds * C3_TIMEFRAME_MULTIPLIER + C3_CLOSE_TO_WRITE_SLACK_SECONDS
+
+
+def _c3_boot_grace_seconds() -> int:
+    """One LANE bar plus slack, read late -- 3900s at 1h, 1200s at 15m.
+
+    Indexes _TF_SECONDS directly: every SUPPORTED_LIVE_LANE_TIMEFRAMES
+    entry is pinned present by a test, and a lane C3 cannot size must not
+    quietly fall back to some other lane's grace.
+    """
+    return _TF_SECONDS[_c3_lane_timeframe()] + C3_BOOT_GRACE_SLACK_SECONDS
+
+
+def c3_running_view() -> dict[str, object]:
+    """A copy of what this process's C3 saw on its last tick (see _C3_LAST_VIEW)."""
+    return dict(_C3_LAST_VIEW)
+
+
 def _c3_fleet_pickup_seconds() -> int:
     """Longest a supervisor can take to NOTICE a new fleet symbol, read late.
 
@@ -510,18 +565,26 @@ async def detect_per_symbol_prediction_freshness(
         C3's original value — one symbol silently drops out of the WS
         fleet while its siblings keep flowing.
 
-    Boot grace: suppressed for the first C3_BOOT_GRACE_SECONDS after
+    Boot grace: suppressed for the first _c3_boot_grace_seconds() after
     the healer module loaded (~= container start). Before the grace
     elapses every prediction is pre-boot vintage; every symbol looks
     stale → cry-wolf on every deploy (85 warnings observed on the
     prod-promotion #27 first tick, 2026-07-24).
     """
     findings: list[HealerFinding] = []
+    lane = _c3_lane_timeframe()
+    boot_grace = _c3_boot_grace_seconds()
+    _C3_LAST_VIEW.clear()
+    _C3_LAST_VIEW.update({
+        "lane": lane, "boot_grace_s": boot_grace, "suppressed": True,
+        "expected": None,
+    })
     uptime = _container_uptime_seconds()
-    if uptime < C3_BOOT_GRACE_SECONDS:
+    if uptime < boot_grace:
         # Suppressed. Deploys don't produce noise; the next tick after
         # the grace window will fire if anything is actually stale.
         return findings
+    _C3_LAST_VIEW["suppressed"] = False
 
     now = datetime.now(timezone.utc)
     try:
@@ -535,6 +598,10 @@ async def detect_per_symbol_prediction_freshness(
             # 2026-12-06) while missing real symbols. See
             # _load_expected_prediction_pairs.
             expected_pairs = await _load_expected_prediction_pairs(session)
+            _C3_LAST_VIEW["expected"] = len(expected_pairs)
+            _C3_LAST_VIEW["expected_timeframes"] = sorted(
+                {tf for _sym, tf in expected_pairs}
+            )
             # Empty-universe guard: NEVER silently pass. A detector that
             # goes quiet because its input vanished is the worst failure
             # mode. Emit ONE warning finding so healer-status surfaces it
@@ -572,12 +639,12 @@ async def detect_per_symbol_prediction_freshness(
                 ),
             )).all()
             shadow_fresh = await _shadow_worker_is_fresh(session, now=now)
-            _lane_seconds = _TF_SECONDS.get(_c3_lane_timeframe())
+            _lane_seconds = _TF_SECONDS.get(lane)
             grace_pairs: set[str] = (
                 await _c3_fleet_grace_pairs(
                     session, now=now,
                     threshold_seconds=(
-                        _lane_seconds * C3_TIMEFRAME_MULTIPLIER
+                        _c3_stale_after_seconds(_lane_seconds)
                         + _c3_fleet_pickup_seconds()
                     ),
                 )
@@ -585,6 +652,7 @@ async def detect_per_symbol_prediction_freshness(
             )
     except Exception as e:  # noqa: BLE001
         log.warning("healer C3: query failed: %s", e)
+        _C3_LAST_VIEW["error"] = str(e)[:200]
         return []
 
     stale_syms: list[dict[str, object]] = []
@@ -611,12 +679,12 @@ async def detect_per_symbol_prediction_freshness(
             max_ts = max_ts.replace(tzinfo=timezone.utc)
         total_pairs += 1
         age_seconds = (now - max_ts).total_seconds()
-        if age_seconds > tf_seconds * C3_TIMEFRAME_MULTIPLIER:
+        if age_seconds > _c3_stale_after_seconds(tf_seconds):
             stale_syms.append({
                 "symbol": r.symbol,
                 "timeframe": tf,
                 "age_seconds": int(age_seconds),
-                "threshold_seconds": tf_seconds * C3_TIMEFRAME_MULTIPLIER,
+                "threshold_seconds": _c3_stale_after_seconds(tf_seconds),
                 "never_reported": False,
             })
 
@@ -641,10 +709,16 @@ async def detect_per_symbol_prediction_freshness(
             "symbol": sym,
             "timeframe": tf,
             "age_seconds": None,
-            "threshold_seconds": tf_seconds * C3_TIMEFRAME_MULTIPLIER,
+            "threshold_seconds": _c3_stale_after_seconds(tf_seconds),
             "never_reported": True,
         })
 
+    _C3_LAST_VIEW.update({
+        "evaluated_at": now.isoformat(timespec="seconds"),
+        "pairs_evaluated": total_pairs,
+        "stale": sum(1 for i in stale_syms if not i["never_reported"]),
+        "never_reported": sum(1 for i in stale_syms if i["never_reported"]),
+    })
     if not stale_syms:
         # Everything fresh — reset any accumulated universe_stall streak.
         _C3_UNIVERSE_STALL_STREAK.pop("universe_stall", None)
@@ -743,7 +817,7 @@ async def detect_per_symbol_prediction_freshness(
                 summary=(
                     f"{len(stale_syms)}/{total_pairs} symbol/tf pair(s) with "
                     f"predictions older than {C3_TIMEFRAME_MULTIPLIER}× "
-                    f"timeframe"
+                    f"timeframe + {C3_CLOSE_TO_WRITE_SLACK_SECONDS}s"
                 ),
                 details={
                     "stale_count": len(stale_syms),
@@ -957,7 +1031,8 @@ async def detect_rl_checkpoint_load_health(
 __all__ = [
     "C1_HOURLY_RATE_LIMIT",
     "C2_UNIVERSE_QUIET_LOOKBACK_MINUTES",
-    "C3_BOOT_GRACE_SECONDS",
+    "C3_BOOT_GRACE_SLACK_SECONDS",
+    "C3_CLOSE_TO_WRITE_SLACK_SECONDS",
     "C3_SHADOW_WORKER_FRESH_SECONDS",
     "C3_TIMEFRAME_MULTIPLIER",
     "C3_UNIVERSE_STALL_RATIO",
@@ -965,6 +1040,7 @@ __all__ = [
     "C4_BLOCKED_RATE_THRESHOLD",
     "C4_LOOKBACK_HOURS",
     "C4_MIN_SAMPLE_SIZE",
+    "c3_running_view",
     "detect_blocked_rate_anomaly",
     "detect_dispatch_error_rate",
     "detect_per_symbol_prediction_freshness",

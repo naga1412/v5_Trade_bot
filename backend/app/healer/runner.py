@@ -24,6 +24,7 @@ from collections.abc import Awaitable, Callable
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.healer.detectors import (
+    c3_running_view,
     detect_blocked_rate_anomaly,
     detect_dispatch_error_rate,
     detect_per_symbol_prediction_freshness,
@@ -123,10 +124,14 @@ async def run_healer_detector_loop(
     while True:
         try:
             counts = await run_one_tick(session_factory)
+            # "c3": C3's OWN view from this tick (lane, boot grace,
+            # expected-pair count). The 15m lane read-back reads the
+            # healer's lane from here -- the running process -- rather
+            # than recomputing it in a fresh interpreter.
             await record_heartbeat(
                 session_factory, WORKER_NAME,
                 status="ok",
-                details={"tick_counts": counts},
+                details={"tick_counts": counts, "c3": c3_running_view()},
             )
         except asyncio.CancelledError:
             raise

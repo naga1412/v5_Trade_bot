@@ -10,7 +10,19 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 
-from scripts.lane_readback import off_hour_share, percentile, volume_trigger
+from scripts.lane_readback import (
+    bars_due,
+    lane_runs,
+    lane_state,
+    off_hour_share,
+    parse_docker_time,
+    parse_env_lines,
+    percentile,
+    spawn_attests,
+    spawn_log_summary,
+    volume_readability,
+    volume_trigger,
+)
 
 FLIP = datetime(2026, 12, 7, 6, 0, tzinfo=timezone.utc)
 
@@ -78,3 +90,132 @@ def test_off_hour_share_is_the_15m_signature() -> None:
     assert off_hour_share(closes) == 0.75
     assert off_hour_share([FLIP, FLIP + timedelta(hours=1)]) == 0.0
     assert off_hour_share([]) is None
+
+
+# ---- per-site read-back (2026-12-06, work order items 3 and 5) ------------
+
+T0 = datetime(2026, 12, 7, 10, 0, tzinfo=timezone.utc)
+
+
+def _m(minutes: float) -> datetime:
+    return T0 + timedelta(minutes=minutes)
+
+
+_LOG = [
+    "INFO app.ws.keepalive ws_keepalive: starting (tf=15m, refresh=3600s, hb=60s)",
+    "INFO app.ws.keepalive ws_keepalive: starting ETH/USDT/15m (established_top20)",
+    "INFO app.ws.keepalive ws_keepalive: starting SOL/USDT/15m (liquidity_added_spot)",
+    # the same child again, after a drop and re-add: one pair, not two
+    "INFO app.ws.keepalive ws_keepalive: starting ETH/USDT/15m (established_top20)",
+    "INFO app.ws.futures_poll futures_poll: starting (tf=15m, refresh=3600s, hb=60s)",
+    "INFO app.ws.futures_poll futures_poll: starting 1000PEPE/USDT/15m",
+    # noise that names the singleton but is not a spawn
+    "INFO app.ws.live_prediction dispatch BTC/USDT/15m -> sent_telegram: ok",
+]
+
+
+def test_spawn_log_counts_each_supervisors_own_children() -> None:
+    """Hand-counted from _LOG: keepalive started ETH and SOL (ETH twice, one
+    pair), futures_poll started 1000PEPE; both supervisors' own lines say
+    15m; the dispatch line names BTC but spawned nothing."""
+    assert spawn_log_summary(_LOG) == {
+        "ws_keepalive": {"supervisor_tfs": ["15m"], "pairs": 2, "tfs": ["15m"],
+                         "singleton_starts": 0},
+        "futures_poll": {"supervisor_tfs": ["15m"], "pairs": 1, "tfs": ["15m"],
+                         "singleton_starts": 0},
+    }
+
+
+def test_a_fleet_that_starts_the_singleton_is_caught_by_its_own_log() -> None:
+    log = _LOG + ["INFO ws_keepalive: starting BTC/USDT/15m (established_top20)"]
+    summary = spawn_log_summary(log)
+    assert summary["ws_keepalive"]["singleton_starts"] == 1
+    assert spawn_attests(summary, "ws_keepalive")[0] is False
+    assert spawn_attests(summary, "futures_poll")[0] is True
+
+
+def test_an_incomplete_log_attests_NOTHING() -> None:
+    """Absence of an error is not evidence. With the supervisor's own start
+    line missing (a truncated log, or one from the wrong container), the
+    singleton's absence from it proves nothing -- None, not True."""
+    no_supervisor = [ln for ln in _LOG if "(tf=" not in ln]
+    summary = spawn_log_summary(no_supervisor)
+    assert spawn_attests(summary, "ws_keepalive")[0] is None
+    assert spawn_attests(None, "ws_keepalive")[0] is None
+    assert spawn_attests(spawn_log_summary(_LOG), "ws_keepalive")[0] is True
+
+
+def test_runs_split_on_a_gap_over_an_hour_so_a_reflip_is_its_own_run() -> None:
+    """10:00-10:30, then 11:30 is 3600s after 10:30 (same run, <= 1h), then
+    13:00 is 5400s after 11:30 (new run)."""
+    opens = [_m(0), _m(15), _m(30), _m(90), _m(180), _m(195), _m(15)]
+    assert lane_runs(opens) == [(_m(0), _m(90)), (_m(180), _m(195))]
+    assert lane_runs([]) == []
+
+
+_1H = {"keepalive heartbeat": "1h", "futures_poll heartbeat": "1h", "healer C3 view": "1h"}
+_15 = {"keepalive heartbeat": "15m", "futures_poll heartbeat": "15m", "healer C3 view": "15m"}
+
+
+def test_lane_state_reads_the_change_from_runs_and_running_reads() -> None:
+    run = [(_m(0), _m(60))]
+    # an active run: FLIPPED up to exactly 3600s after its newest bar-open
+    assert lane_state(run, _m(120), _15, None) == "FLIPPED"
+    assert lane_state(run, _m(120) + timedelta(seconds=1), _1H, None) == "REVERTED"
+    # an active run is FLIPPED even with a site left on 1h -- the
+    # per-site check, not the state, is what flags that site
+    assert lane_state(run, _m(70), {**_15, "futures_poll heartbeat": "1h"}, None) == "FLIPPED"
+    # no run: every read 1h -> NOT_FLIPPED; a site that did not report is
+    # left out, not counted as disagreeing
+    assert lane_state([], _m(0), _1H, None) == "NOT_FLIPPED"
+    assert lane_state([], _m(0), {**_1H, "healer C3 view": None}, None) == "NOT_FLIPPED"
+    assert lane_state([], _m(0), {k: None for k in _1H}, None) == "MIXED"
+    assert lane_state([], _m(0), {**_1H, "keepalive heartbeat": "15m"}, None) == "MIXED"
+
+
+def test_a_flip_with_no_15m_bar_yet_is_PENDING_for_one_bar_plus_300s_then_STOPPED() -> None:
+    """900 + 300 = 1200s: started 1199s ago is pending, 1200s ago is a lane
+    that is not producing. With no container start time, it cannot be
+    called pending."""
+    now = _m(60)
+    assert lane_state([], now, _15, now - timedelta(seconds=1199)) == "FLIP_PENDING"
+    assert lane_state([], now, _15, now - timedelta(seconds=1200)) == "STOPPED"
+    assert lane_state([], now, _15, None) == "STOPPED"
+    # a re-flip after a revert: the old run is long over
+    assert lane_state([(_m(-600), _m(-500))], now, _15, now - timedelta(seconds=60)) == "FLIP_PENDING"
+
+
+def test_volume_is_STRUCTURAL_ONLY_for_the_first_12h() -> None:
+    assert volume_readability(11.99).startswith("STRUCTURAL ONLY")
+    assert "prove NOTHING" in volume_readability(0.5)
+    assert volume_readability(12.0).startswith("hours 12-24 READABLE")
+    assert "6.0h of its 12h" in volume_readability(18.0)
+    assert volume_readability(24.0).startswith("24h complete")
+
+
+def test_bars_due_counts_bars_whose_close_plus_write_slack_has_passed() -> None:
+    """15m from 10:15: at 11:02:00 the 10:45 bar closed at 11:00 and its
+    row was due by 11:02 -> 10:15, 10:30, 10:45 = 3. One second earlier,
+    10:45 is not yet due -> 2. An off-grid start rounds UP to the grid.
+    1h from 10:00 at 12:02 -> 10:00 and 11:00 = 2."""
+    assert bars_due(_m(15), _m(62), 900) == 3
+    assert bars_due(_m(15), _m(62) - timedelta(seconds=1), 900) == 2
+    assert bars_due(_m(10), _m(62), 900) == 3
+    assert bars_due(_m(0), _m(122), 3600) == 2
+    assert bars_due(_m(15), _m(20), 900) == 0
+
+
+def test_docker_start_time_and_env_block_parse() -> None:
+    assert parse_docker_time("2026-12-06T15:47:12.123456789Z") == datetime(
+        2026, 12, 6, 15, 47, 12, 123456, tzinfo=timezone.utc)
+    assert parse_docker_time("2026-12-06T15:47:12Z") == datetime(
+        2026, 12, 6, 15, 47, 12, tzinfo=timezone.utc)
+    assert parse_docker_time("") is None
+    assert parse_docker_time("not a time") is None
+    # "provided, nothing set" ({}) must stay distinct from "not provided" (None)
+    assert parse_env_lines(None) is None
+    assert parse_env_lines("LIVE_LANE_TIMEFRAME=15m") is None
+    assert parse_env_lines("#provided\n") == {}
+    assert parse_env_lines("#provided\nLIVE_LANE_TIMEFRAME=15m\nMIN_ENTRY_SCORE_LONG=0.44") == {
+        "LIVE_LANE_TIMEFRAME": "15m", "MIN_ENTRY_SCORE_LONG": "0.44"}
+

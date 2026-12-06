@@ -1208,8 +1208,37 @@ jobs:
             lane-readback)
               # Repo file over stdin -- one source of truth, runs before
               # the script is deployed. No base64 copy (#600).
-              ssh -i ~/.ssh/hetzner_key "$USER_DEFAULTED@$HETZNER_HOST" \
-                "cd $DIR_DEFAULTED && docker compose exec -T backend python -" \
+              #
+              # PER SITE (2026-12-06). Docker's own record is read here on
+              # the host and passed in: the container's start time, the
+              # lane keys in the host .env (DECLARED) and in the
+              # container's env (as CREATED -- .env reaches it through
+              # compose env_file:, so only `up -d` changes it), and each
+              # supervisor's OWN start lines since the container started,
+              # summarised on the runner by the same script. Only the
+              # three lane keys are grepped -- no other env value leaves
+              # the host. Passed base64-encoded, so nothing needs quoting.
+              SSH_T="$USER_DEFAULTED@$HETZNER_HOST"
+              KEYS='^(LIVE_LANE_TIMEFRAME|MIN_ENTRY_SCORE_LONG|MIN_ENTRY_SCORE_SHORT)='
+              STARTED=$(ssh -i ~/.ssh/hetzner_key "$SSH_T" \
+                "docker inspect tr-backend --format '{{.State.StartedAt}}'")
+              CENV=$(ssh -i ~/.ssh/hetzner_key "$SSH_T" \
+                "docker inspect tr-backend --format '{{range .Config.Env}}{{println .}}{{end}}' | grep -E '$KEYS' || true")
+              HENV=$(ssh -i ~/.ssh/hetzner_key "$SSH_T" \
+                "grep -E '$KEYS' $DIR_DEFAULTED/.env || true")
+              SPAWN=$(ssh -i ~/.ssh/hetzner_key "$SSH_T" \
+                "cd $DIR_DEFAULTED && docker compose logs --no-log-prefix --since '$STARTED' backend 2>&1" \
+                | python3 backend/scripts/lane_readback.py --spawn-log)
+              CENV_B64=$(printf '#provided\n%s\n' "$CENV" | base64 -w0)
+              HENV_B64=$(printf '#provided\n%s\n' "$HENV" | base64 -w0)
+              SPAWN_B64=$(printf '%s' "$SPAWN" | base64 -w0)
+              ssh -i ~/.ssh/hetzner_key "$SSH_T" \
+                "cd $DIR_DEFAULTED && docker compose exec -T \
+                   -e LANE_CONTAINER_STARTED=$STARTED \
+                   -e LANE_CONTAINER_ENV_B64=$CENV_B64 \
+                   -e LANE_HOST_ENV_B64=$HENV_B64 \
+                   -e LANE_SPAWN_B64=$SPAWN_B64 \
+                   backend python -" \
                 < backend/scripts/lane_readback.py
               ;;
             settings-check)

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""READ-ONLY: read the live lane back OFF THE RUNNING OBJECT, and evaluate
-the pre-registered rollback triggers.
+"""READ-ONLY: read the live lane back OFF THE RUNNING OBJECT, PER SITE, and
+evaluate the pre-registered rollback triggers.
 
 Steps 5 and 6 of the 15m-lane work order. The triggers this evaluates are
 pre-registered in docs/superpowers/decisions/
@@ -11,35 +11,55 @@ trigger cannot quietly become "whatever the probe happened to print".
 WHY "THE RUNNING OBJECT" AND NOT .env. config.py carries extra="ignore":
 a misspelled variable name silently takes the default, so the .env file
 proves nothing. And `docker compose restart` keeps the container's old
-environment. So the lane is read back four independent ways, and the ones
-that count are the workers' OWN reports of what they are running:
+environment. So the lane is read PER SITE, each from its own source, and
+never aggregated before it is printed:
 
-  [1] Settings in the container (fresh interpreter, the container's env)
-  [2] the keepalive and futures_poll supervisors' heartbeats, whose details
-      carry the timeframe each supervisor is actually running
-  [3] what is actually being written to predictions -- including the BTC
-      singleton, which has no supervisor heartbeat of its own (every
-      run_live_prediction instance shares the live_worker heartbeat)
-  [4] healer C3's own expected-pair computation, run in the container
+  [0] docker, on the host (passed in by the workflow): the lane keys in the
+      host .env (DECLARED), in the container's env (as CREATED), and the
+      container's start time. .env reaches the backend through compose
+      `env_file:`, not a bind mount, so a changed .env needs `up -d` to
+      reach the container; [0] shows whether it did.
+  [1] Settings, in a fresh interpreter -- the container's env, NOT yet the
+      running process
+  [2] each supervisor's OWN heartbeat (keepalive, futures_poll), the
+      healer's OWN C3 view (published in its heartbeat since 2026-12-06),
+      and each supervisor's OWN start lines in the container log since
+      the container started
+  [3] what is actually being written to predictions -- the only read the
+      BTC singleton has, since every run_live_prediction instance shares
+      the live_worker heartbeat
 
-THE FLIP TIME IS READ FROM THE DATA. The live lane wrote zero 15m
-predictions before the flip (verified 2026-11-14 and 2026-12-06), so the
-first 15m prediction marks it. No input is needed and none can be wrong.
+THE LANE STATE IS READ FROM THE DATA. The live lane wrote zero 15m
+predictions before the flip, so 15m bar-opens mark it. They are split into
+RUNS at any gap over an hour, so a revert and a later re-flip read as two
+runs, not one. No input is needed and none can be wrong.
 
 Writes nothing. Exits 0 whether or not a trigger fires; the verdicts are
 printed, not encoded in the exit code, because this is a report.
+
+`--spawn-log` mode reads container log lines on stdin and prints a JSON
+summary of each supervisor's start lines. The workflow runs it on the
+runner and passes the result in; stdlib only, so it runs there.
 """
 from __future__ import annotations
 
 import asyncio
+import base64
+import json
+import os
+import re
 import sys
-from datetime import datetime, timedelta
+from collections.abc import Iterable
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 LANE = "15m"
 LANE_SECONDS = 900
+BASE_LANE = "1h"
+BASE_LANE_SECONDS = 3600
+SINGLETON = "BTC/USDT"
 # --- pre-registered triggers (see the pre-registration doc) ----------------
 VOLUME_TRIGGER_PER_DAY = 40
 # Dedup keys on (symbol, direction) with NO timeframe, so 1h sends from the
@@ -59,6 +79,34 @@ BASELINE_1H_MEDIAN_S, BASELINE_1H_P90_S = 23.78, 54.33
 # reverted.
 LATENCY_INVESTIGATE_MEDIAN_S = 60.0
 HEALER_TICK_SECONDS = 300
+# A gap of more than this between consecutive 15m bar-opens starts a new
+# RUN: a container restart costs a bar or two, a revert and re-flip far
+# more. Without runs, the first 15m row ever would date every later flip.
+RUN_GAP_SECONDS = 3600
+# Newest 15m bar-open older than this => the 15m lane is not writing.
+STOPPED_AFTER_SECONDS = 3600
+# After a container start the first 15m row is due within one bar plus
+# slack -- the same allowance healer C3's boot grace uses at 15m (1200s).
+FIRST_BAR_DUE_SECONDS = LANE_SECONDS + 300
+# C3's close-to-write slack: a bar's row is due by close + this.
+WRITE_SLACK_SECONDS = 120
+# predictions has NO unique key on (symbol, timeframe, ts) -- only id and
+# row_hash -- so two writers on one pair write two rows per bar, and a
+# duplicate count CAN go red. Baseline, measured 2026-12-06:
+BASELINE_DUP_GROUPS = "0 of 173,308 (symbol, 1h, ts) groups over 120 days"
+SITES = ("ws_keepalive", "futures_poll")
+# "ws_keepalive: starting ETH/USDT/15m (established_top20)" and
+# "futures_poll: starting 1000PEPE/USDT/15m" -- one per child spawned.
+CHILD_START = re.compile(
+    r"\b(?P<site>ws_keepalive|futures_poll): starting "
+    r"(?P<pair>[A-Z0-9]+/[A-Z0-9]+)/(?P<tf>\d+[mhdw])\b"
+)
+# "ws_keepalive: starting (tf=15m, refresh=3600s, hb=60s)" -- the
+# supervisor's own line. Its absence means the log is incomplete, and an
+# incomplete log proves nothing by what it does not contain.
+SUPERVISOR_START = re.compile(
+    r"\b(?P<site>ws_keepalive|futures_poll): starting \(tf=(?P<tf>\w+)"
+)
 
 
 def percentile(values: list[float], q: float) -> float | None:
@@ -103,28 +151,211 @@ def off_hour_share(bar_closes: list[datetime]) -> float | None:
     return sum(1 for t in bar_closes if t.minute != 0) / len(bar_closes)
 
 
+def spawn_log_summary(lines: Iterable[str]) -> dict[str, dict[str, object]]:
+    """Each supervisor's own start lines: its lane, its children, the singleton.
+
+    Runs on the workflow runner over `docker compose logs --since <container
+    start>`, so it is stdlib only.
+    """
+    pairs: dict[str, set[tuple[str, str]]] = {s: set() for s in SITES}
+    sup: dict[str, list[str]] = {s: [] for s in SITES}
+    singleton: dict[str, int] = {s: 0 for s in SITES}
+    for line in lines:
+        m = SUPERVISOR_START.search(line)
+        if m:
+            sup[m["site"]].append(m["tf"])
+            continue
+        m = CHILD_START.search(line)
+        if m:
+            pairs[m["site"]].add((m["pair"], m["tf"]))
+            if m["pair"] == SINGLETON:
+                singleton[m["site"]] += 1
+    return {
+        s: {
+            "supervisor_tfs": sup[s],
+            "pairs": len(pairs[s]),
+            "tfs": sorted({tf for _p, tf in pairs[s]}),
+            "singleton_starts": singleton[s],
+        }
+        for s in SITES
+    }
+
+
+def spawn_attests(summary: dict | None, site: str) -> tuple[bool | None, str]:
+    """Does `site`'s own log attest it did NOT start the singleton?
+
+    True = its start line is present and the singleton is not among its
+    children. False = it started the singleton. None = CANNOT ATTEST: no log
+    was passed in, or the supervisor's own start line is missing, so the log
+    is incomplete -- and an incomplete log's silence is not evidence.
+    """
+    if summary is None:
+        return None, "spawn log not provided"
+    s = summary.get(site)
+    if not s or not s.get("supervisor_tfs"):
+        return None, "supervisor start line absent -- log incomplete, cannot attest"
+    if s.get("singleton_starts"):
+        return False, f"STARTED {SINGLETON} {s['singleton_starts']}x"
+    return True, f"{s['pairs']} pairs started, {SINGLETON} not among them"
+
+
+def lane_runs(bar_opens: Iterable[datetime]) -> list[tuple[datetime, datetime]]:
+    """Contiguous runs of 15m bar-opens; a gap over RUN_GAP_SECONDS splits."""
+    runs: list[tuple[datetime, datetime]] = []
+    for t in sorted(set(bar_opens)):
+        if runs and (t - runs[-1][1]).total_seconds() <= RUN_GAP_SECONDS:
+            runs[-1] = (runs[-1][0], t)
+        else:
+            runs.append((t, t))
+    return runs
+
+
+def lane_state(
+    runs: list[tuple[datetime, datetime]],
+    now: datetime,
+    reads: dict[str, str | None],
+    started_at: datetime | None,
+) -> str:
+    """NOT_FLIPPED, FLIP_PENDING, FLIPPED, STOPPED, REVERTED or MIXED.
+
+    `reads` are the RUNNING OBJECT's own lane reports -- supervisor
+    heartbeats, the healer's C3 view. None means that site did not report,
+    and it is left out rather than guessed.
+
+      FLIPPED       the latest 15m run is still writing
+      FLIP_PENDING  every running read is 15m, no 15m bar yet, and the
+                    container started less than one bar + slack ago
+      STOPPED       every running read is 15m but nothing 15m is being
+                    written past that allowance -- a lane not producing
+      REVERTED      15m runs exist, have stopped, and every read is 1h
+      NOT_FLIPPED   no 15m run ever, every read is 1h
+      MIXED         the running reads disagree, or none reported
+    """
+    present = {k: v for k, v in reads.items() if v is not None}
+    if runs and (now - runs[-1][1]).total_seconds() <= STOPPED_AFTER_SECONDS:
+        return "FLIPPED"
+    if present and all(v == LANE for v in present.values()):
+        if started_at is not None and (now - started_at).total_seconds() < FIRST_BAR_DUE_SECONDS:
+            return "FLIP_PENDING"
+        return "STOPPED"
+    if present and all(v == BASE_LANE for v in present.values()):
+        return "REVERTED" if runs else "NOT_FLIPPED"
+    return "MIXED"
+
+
+def volume_readability(elapsed_h: float) -> str:
+    """What a volume count at `elapsed_h` after a flip OR a revert can show.
+
+    The dedup gate keys on (symbol, direction) with no timeframe, so cards
+    sent on the other lane in the 12h before the change suppress this
+    lane's for up to 12h after it. Hours 0-12 undercount by construction.
+    """
+    if elapsed_h < CARRYOVER_HOURS:
+        return ("STRUCTURAL ONLY -- hours 0-12 after ANY flip or revert undercount by "
+                "construction (dedup carry-over); these counts prove NOTHING about the bar")
+    if elapsed_h < 24:
+        return (f"hours 12-24 READABLE for volume -- window B holds "
+                f"{elapsed_h - CARRYOVER_HOURS:.1f}h of its 12h so far")
+    return "24h complete -- window B (hours 12-24) is the volume read"
+
+
+def bars_due(start: datetime, now: datetime, bar_s: int,
+             write_slack_s: int = WRITE_SLACK_SECONDS) -> int:
+    """Bar-opens on the epoch grid at or after `start` whose row is due by
+    `now` -- i.e. whose close + write slack has passed."""
+    first = -(-int(start.timestamp()) // bar_s) * bar_s
+    last = (int(now.timestamp()) - bar_s - write_slack_s) // bar_s * bar_s
+    return 0 if last < first else (last - first) // bar_s + 1
+
+
+def parse_docker_time(raw: str | None) -> datetime | None:
+    """docker's RFC3339Nano ('2026-12-06T15:47:12.123456789Z') to UTC."""
+    if not raw:
+        return None
+    m = re.fullmatch(r"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.(\d+))?Z", raw.strip())
+    if not m:
+        return None
+    frac = (m.group(2) or "")[:6].ljust(6, "0")
+    return datetime.fromisoformat(f"{m.group(1)}.{frac}").replace(tzinfo=timezone.utc)
+
+
+def parse_env_lines(text: str | None) -> dict[str, str] | None:
+    """KEY=VALUE lines; None when the workflow did not pass the block at all.
+
+    The workflow always prefixes '#provided', so "provided, no keys set"
+    ({}) stays distinct from "not provided" (None).
+    """
+    if text is None or "#provided" not in text:
+        return None
+    out: dict[str, str] = {}
+    for line in text.splitlines():
+        if line.startswith("#") or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        out[k.strip()] = v.strip()
+    return out
+
+
 def _age(now: datetime, t: datetime | None) -> str:
     return "never" if t is None else f"{(now - t).total_seconds():.0f}s ago"
 
 
-async def main() -> int:
-    import datetime as dt
+def _b64_env(name: str) -> str | None:
+    raw = os.environ.get(name)
+    if raw is None:
+        return None
+    try:
+        return base64.b64decode(raw).decode("utf-8", "replace")
+    except ValueError:
+        return None
 
+
+def _flag(lane: object, target: str) -> str:
+    return "  " if lane == target else "!!"
+
+
+async def main() -> int:
     import sqlalchemy as sa
 
     from app.config import get_settings
     from app.db.session import get_session_factory
 
-    now = dt.datetime.now(dt.timezone.utc)
+    now = datetime.now(timezone.utc)
     verdicts: list[str] = []
-    print("=" * 92)
-    print(f"LIVE LANE READ-BACK -- read-only. as-of {now.isoformat(timespec='seconds')}")
-    print("=" * 92)
+    print("=" * 100)
+    print(f"LIVE LANE READ-BACK, PER SITE -- read-only. as-of {now.isoformat(timespec='seconds')}")
+    print("=" * 100)
 
-    # [1] settings ---------------------------------------------------------
+    # [0] docker, on the host -----------------------------------------------
+    started_at = parse_docker_time(os.environ.get("LANE_CONTAINER_STARTED"))
+    host_env = parse_env_lines(_b64_env("LANE_HOST_ENV_B64"))
+    cont_env = parse_env_lines(_b64_env("LANE_CONTAINER_ENV_B64"))
+    spawn: dict | None = None
+    raw_spawn = _b64_env("LANE_SPAWN_B64")
+    if raw_spawn:
+        try:
+            spawn = json.loads(raw_spawn)
+        except ValueError:
+            spawn = None
+    print("[0] DOCKER, read on the host by the workflow (env_file: .env -> container env at CREATE)")
+    print(f"    container started  {started_at} "
+          f"({'not provided -- run via the ops-debug workflow' if started_at is None else _age(now, started_at)})")
+    lane_keys = ("LIVE_LANE_TIMEFRAME", "MIN_ENTRY_SCORE_LONG", "MIN_ENTRY_SCORE_SHORT")
+    for key in lane_keys:
+        h = "not provided" if host_env is None else host_env.get(key, "(unset -> code default)")
+        c = "not provided" if cont_env is None else cont_env.get(key, "(unset -> code default)")
+        mark = "" if host_env is None or cont_env is None or h == c else \
+            "   !! .env and the container DISAGREE -- the container was not recreated from this .env"
+        print(f"    {key:22s} host .env (DECLARED) = {h:24s} container env (CREATED) = {c}{mark}")
+        if mark:
+            verdicts.append(f"TRIGGER 3: {key} is {h!r} in .env but {c!r} in the running container "
+                            "-> not recreated (`up -d`, not `restart`); read the running object")
+
+    # [1] settings ----------------------------------------------------------
     st = get_settings()
     lane_setting = getattr(st, "LIVE_LANE_TIMEFRAME", "NOT_IN_SCHEMA (pre-step-4 code)")
-    print("[1] SETTINGS, container env (a fresh interpreter -- NOT yet the running object)")
+    print()
+    print("[1] SETTINGS, fresh interpreter in the container (the container's env -- NOT the running process)")
     print(f"    LIVE_LANE_TIMEFRAME           = {lane_setting}")
     print(f"    MIN_ENTRY_SCORE_LONG / SHORT  = {st.MIN_ENTRY_SCORE_LONG} / "
           f"{getattr(st, 'MIN_ENTRY_SCORE_SHORT', 'NOT_IN_SCHEMA')}")
@@ -132,30 +363,52 @@ async def main() -> int:
 
     sf = get_session_factory()
     async with sf() as s:
-        # [2] supervisors' own reports -----------------------------------
+        # [2] the running objects' own reports ------------------------------
         print()
-        print("[2] RUNNING OBJECT -- each supervisor's own heartbeat")
+        print("[2] RUNNING OBJECT -- each site's OWN report")
         hb = {r.worker_name: r for r in (await s.execute(sa.text(
             "SELECT worker_name, beat_at, last_status, details FROM worker_heartbeats "
             "WHERE worker_name IN ('ws_keepalive_task', 'futures_poll_task', "
             "'healer_detector_task')"
         ))).all()}
-        sup_tfs: dict[str, object] = {}
+
+        def _details(name: str) -> dict:
+            r = hb.get(name)
+            return r.details if r is not None and isinstance(r.details, dict) else {}
+
         for name in ("ws_keepalive_task", "futures_poll_task", "healer_detector_task"):
             r = hb.get(name)
             if r is None:
                 print(f"    {name:22s} NO HEARTBEAT ROW")
                 continue
-            d = r.details if isinstance(r.details, dict) else {}
-            tf = d.get("timeframe")
-            if name != "healer_detector_task":
-                sup_tfs[name] = tf
-            extra = (f"children={d.get('children')}"
-                     + (f" producing={d.get('children_producing')}" if "children_producing" in d else ""))
-            print(f"    {name:22s} beat {_age(now, r.beat_at):>12s}  status={r.last_status:6s}"
-                  f"  timeframe={tf}  {extra if name != 'healer_detector_task' else ''}")
+            print(f"    {name:22s} beat {_age(now, r.beat_at):>12s}  status={r.last_status}")
+        ka, fp = _details("ws_keepalive_task"), _details("futures_poll_task")
+        c3v = _details("healer_detector_task").get("c3")
+        c3v = c3v if isinstance(c3v, dict) and c3v else None
+        print(f"    keepalive heartbeat    timeframe={ka.get('timeframe')} children={ka.get('children')}")
+        print(f"    futures_poll heartbeat timeframe={fp.get('timeframe')} children={fp.get('children')} "
+              f"producing={fp.get('children_producing')} dead={fp.get('dead_symbols')}")
+        if c3v is None:
+            print("    healer C3 view         ABSENT from its heartbeat (healer predates 2026-12-06, "
+                  "or has not ticked) -- C3 falls back to a fresh-interpreter read in [4]")
+        else:
+            print(f"    healer C3 view         lane={c3v.get('lane')} boot_grace={c3v.get('boot_grace_s')}s "
+                  f"suppressed={c3v.get('suppressed')} expected={c3v.get('expected')} "
+                  f"evaluated={c3v.get('pairs_evaluated')} stale={c3v.get('stale')} "
+                  f"never={c3v.get('never_reported')} at {c3v.get('evaluated_at')}")
+        for site in SITES:
+            ok, why = spawn_attests(spawn, site)
+            sm = (spawn or {}).get(site, {})
+            print(f"    {site:12s} start log  supervisor tf={sm.get('supervisor_tfs')} "
+                  f"children tfs={sm.get('tfs')} pairs={sm.get('pairs')}  -> {why}")
 
-        # [3] what is being written --------------------------------------
+        reads: dict[str, str | None] = {
+            "keepalive heartbeat": ka.get("timeframe"),
+            "futures_poll heartbeat": fp.get("timeframe"),
+            "healer C3 view": None if c3v is None else c3v.get("lane"),
+        }
+
+        # [3] what is being written -----------------------------------------
         print()
         print("[3] RUNNING OBJECT -- what is actually being written to predictions")
         recent = (await s.execute(sa.text(
@@ -166,82 +419,96 @@ async def main() -> int:
             print(f"    last 2h  tf={r.timeframe:4s} rows={r.n:6d} symbols={r.syms:4d} newest bar open {r.last_ts}")
         if not recent:
             print("    last 2h  NO predictions rows at all")
-        btc = (await s.execute(sa.text(
-            "SELECT timeframe, ts FROM predictions WHERE symbol = 'BTC/USDT' "
-            "ORDER BY ts DESC, id DESC LIMIT 1"
-        ))).one_or_none()
-        print(f"    BTC/USDT singleton newest row: "
-              f"{'none' if btc is None else f'tf={btc.timeframe} bar open {btc.ts}'}")
-        flip_at = (await s.execute(sa.text(
-            "SELECT min(ts) FROM predictions WHERE timeframe = :tf"
-        ), {"tf": LANE})).scalar_one()
-        if flip_at is None:
-            print(f"    FLIP: no {LANE} predictions rows exist -- the live lane has NOT flipped.")
-        else:
-            stale_1h = (await s.execute(sa.text(
+        opens = [r[0] for r in (await s.execute(sa.text(
+            "SELECT DISTINCT ts FROM predictions WHERE timeframe = :tf "
+            "AND ts > now() - interval '30 days'"
+        ), {"tf": LANE})).all()]
+        runs = lane_runs(opens)
+        state = lane_state(runs, now, reads, started_at)
+        run_start, run_end = runs[-1] if runs else (None, None)
+        target = LANE if state in ("FLIPPED", "FLIP_PENDING", "STOPPED") else BASE_LANE
+        print(f"    {LANE} runs, 30d: {len(runs)} "
+              f"{[(a.isoformat(timespec='minutes'), b.isoformat(timespec='minutes')) for a, b in runs[-3:]]}")
+        print(f"    LANE STATE = {state}   (target lane for every read below: {target})")
+        flip_at = run_start if state == "FLIPPED" else None
+        revert_at: datetime | None = None
+        if state == "REVERTED" and run_end is not None:
+            last_close = run_end + timedelta(seconds=LANE_SECONDS)
+            revert_at = started_at if started_at is not None and started_at >= last_close else last_close
+        # The singleton's lane = the timeframes of ITS rows whose bar CLOSED
+        # after the last change. Its newest row overall would still show
+        # the old lane right after a flip or a revert, before its first bar.
+        change_ref = {"FLIPPED": started_at or flip_at, "REVERTED": revert_at,
+                      "FLIP_PENDING": started_at}.get(state) or (now - timedelta(hours=2))
+        btc_tfs = sorted(r[0] for r in (await s.execute(sa.text(
+            "SELECT DISTINCT timeframe FROM predictions WHERE symbol = :b "
+            "AND timeframe IN (:l, :bl) AND ts + CASE WHEN timeframe = :l "
+            "THEN interval '15 minutes' ELSE interval '1 hour' END > :ref"
+        ), {"b": SINGLETON, "l": LANE, "bl": BASE_LANE, "ref": change_ref})).all())
+        btc_read = None if not btc_tfs else "+".join(btc_tfs)
+        print(f"    {SINGLETON} rows whose bar closed after {change_ref.isoformat(timespec='minutes')}: "
+              f"timeframes {btc_tfs or 'none yet'}")
+        stale_1h = (0, 0)
+        if flip_at is not None:
+            stale_1h = tuple((await s.execute(sa.text(
                 "SELECT count(*), count(DISTINCT symbol) FROM predictions "
-                "WHERE timeframe = '1h' AND ts > :t"
-            ), {"t": flip_at + timedelta(hours=1)})).one()
-            print(f"    FLIP: first {LANE} bar open {flip_at} "
+                "WHERE timeframe = :b AND ts > :t"
+            ), {"b": BASE_LANE, "t": flip_at + timedelta(hours=1)})).one())
+            print(f"    FLIP: current run's first {LANE} bar open {flip_at} "
                   f"({(now - flip_at).total_seconds() / 3600:.1f}h ago)")
-            print(f"    1h rows written more than 1h after the flip: {stale_1h[0]} rows, "
-                  f"{stale_1h[1]} symbols (must be 0 -- anything else is a worker left on 1h)")
+            print(f"    {BASE_LANE} rows written more than 1h after the flip: {stale_1h[0]} rows, "
+                  f"{stale_1h[1]} symbols (must be 0 -- anything else is a worker left on {BASE_LANE})")
 
-        # [4] healer C3 capacity ------------------------------------------
+        # [4] healer C3 capacity --------------------------------------------
         print()
-        print("[4] HEALER C3 -- its OWN expected-pair computation, run in this container")
+        print("[4] HEALER C3 -- its OWN view (heartbeat) against an INDEPENDENT fleet + singleton count")
+        fleet = (await s.execute(sa.text(
+            "SELECT cohort, count(DISTINCT symbol) FROM live_fleet_universe "
+            "WHERE snapshot_at = (SELECT max(snapshot_at) FROM live_fleet_universe) "
+            "GROUP BY cohort ORDER BY cohort"
+        ))).all()
+        fleet_rows = (await s.execute(sa.text(
+            "SELECT DISTINCT symbol, cohort FROM live_fleet_universe "
+            "WHERE snapshot_at = (SELECT max(snapshot_at) FROM live_fleet_universe)"
+        ))).all()
+        from app.ws.keepalive import to_pair
+
+        fleet_pairs = {to_pair(r[0]) for r in fleet_rows}
+        spot_pairs = {to_pair(r[0]) for r in fleet_rows
+                      if r[1] in ("established_top20", "liquidity_added_spot")}
+        fut_pairs = {to_pair(r[0]) for r in fleet_rows if r[1] == "futures_poll"}
+        overlap = 1 if SINGLETON in fleet_pairs else 0
+        independent = len(fleet_pairs) + 1 - overlap
+        print(f"    fleet snapshot by cohort = {[(r[0], r[1]) for r in fleet]}")
+        print(f"    independent expected = fleet {len(fleet_pairs)} + singleton 1 - overlap {overlap} "
+              f"= {independent}")
+        c3_lane = None if c3v is None else c3v.get("lane")
+        c3_expected = None if c3v is None else c3v.get("expected")
+        c3_match: bool | None = None
+        if c3v is not None and not c3v.get("suppressed"):
+            c3_match = c3_expected == independent and c3v.get("expected_timeframes") == [c3_lane]
+            print(f"    RUNNING C3: lane {c3_lane}, expected {c3_expected} on "
+                  f"{c3v.get('expected_timeframes')} -> {'MATCH' if c3_match else 'MISMATCH'}")
+        elif c3v is not None:
+            print(f"    RUNNING C3: lane {c3_lane}, inside its {c3v.get('boot_grace_s')}s boot grace -- "
+                  "no expected set computed yet (not a mismatch)")
         from app.healer import detectors
 
-        c3_tf = None
-        c3_match: bool | None = None
-        expected: set[tuple[str, str]] = set()
-        if not hasattr(detectors, "_c3_lane_timeframe"):
-            print("    deployed healer PREDATES the C3 fix (no _c3_lane_timeframe) -- "
-                  "capacity cannot be read from it")
-        else:
-            c3_tf = detectors._c3_lane_timeframe()
-            expected = await detectors._load_expected_prediction_pairs(s)
-            fleet = (await s.execute(sa.text(
-                "SELECT cohort, count(DISTINCT symbol) FROM live_fleet_universe "
-                "WHERE snapshot_at = (SELECT max(snapshot_at) FROM live_fleet_universe) "
-                "GROUP BY cohort ORDER BY cohort"
-            ))).all()
-            fleet_syms = {r[0] for r in (await s.execute(sa.text(
-                "SELECT DISTINCT symbol FROM live_fleet_universe "
-                "WHERE snapshot_at = (SELECT max(snapshot_at) FROM live_fleet_universe)"
-            ))).all()}
-            from app.ws.keepalive import to_pair
-
-            independent = {(to_pair(x), c3_tf) for x in fleet_syms} | {("BTC/USDT", c3_tf)}
-            tfs = sorted({tf for _s, tf in expected})
-            c3_match = independent == expected
-            print(f"    C3 lane timeframe          = {c3_tf}")
-            print(f"    fleet snapshot by cohort    = {[(r[0], r[1]) for r in fleet]}")
-            print(f"    C3 expected pairs           = {len(expected)}  timeframes={tfs}")
-            print(f"    independent count (fleet + BTC singleton, at C3's lane) = {len(independent)}"
-                  f"  -> {'MATCH' if c3_match else 'MISMATCH'}")
-            thr = LANE_SECONDS * 2 if c3_tf == LANE else 7200
-            latest = {(r.symbol, r.timeframe): r.max_ts for r in (await s.execute(sa.text(
-                "SELECT symbol, timeframe, max(ts) AS max_ts FROM predictions "
-                "WHERE ts > now() - interval '2 days' GROUP BY symbol, timeframe"
-            ))).all()}
-            fresh = stale = never = 0
-            for pair in expected:
-                t = latest.get(pair)
-                if t is None:
-                    never += 1
-                elif (now - t).total_seconds() > thr:
-                    stale += 1
-                else:
-                    fresh += 1
-            print(f"    of those: fresh {fresh}, stale {stale}, never-reported (2d) {never} "
-                  f"(stale = newest bar open older than {thr}s)")
+        fresh_tf = detectors._c3_lane_timeframe()
+        fresh_expected = await detectors._load_expected_prediction_pairs(s)
+        print(f"    fresh-interpreter C3 (the container's env, NOT the running healer): lane {fresh_tf}, "
+              f"expected {len(fresh_expected)} on {sorted({tf for _x, tf in fresh_expected})}")
+        if c3v is None:
+            c3_lane = fresh_tf
+            c3_match = (len(fresh_expected) == independent
+                        and {tf for _x, tf in fresh_expected} == {fresh_tf})
         c3_findings = (await s.execute(sa.text(
             "SELECT severity, count(*) FROM healer_findings "
             "WHERE detector_name = 'per_symbol_prediction_freshness' "
             "AND detected_at > now() - interval '24 hours' GROUP BY severity ORDER BY severity"
         ))).all()
-        print(f"    C3 findings, last 24h: {[(r[0], r[1]) for r in c3_findings] or 'none'}")
+        print(f"    C3 findings, last 24h: {[(r[0], r[1]) for r in c3_findings] or 'none'}  "
+              f"(beside {independent} expected pairs)")
         c3_crit_since_flip = 0
         if flip_at is not None:
             c3_crit_since_flip = (await s.execute(sa.text(
@@ -251,9 +518,48 @@ async def main() -> int:
             ), {"f": flip_at})).scalar_one()
             print(f"    C3 CRITICAL findings since the flip: {c3_crit_since_flip}")
 
-        # [5] volume + [6] latency, only once the lane has flipped -------
+        # [5] the singleton, exactly once -----------------------------------
+        print()
+        bar_s = LANE_SECONDS if target == LANE else BASE_LANE_SECONDS
+        # After a revert the first 1h bar can OPEN before the revert and
+        # close after it, so the window starts one 1h bar earlier.
+        window_start = flip_at or (
+            revert_at - timedelta(seconds=BASE_LANE_SECONDS) if revert_at is not None else None
+        ) or (now - timedelta(hours=24))
+        dup = (await s.execute(sa.text(
+            "SELECT count(*) AS groups, "
+            "count(*) FILTER (WHERE n > 1) AS dup, "
+            "count(*) FILTER (WHERE n > 1 AND symbol = :b) AS btc_dup, "
+            "count(*) FILTER (WHERE symbol = :b) AS btc_bars "
+            "FROM (SELECT symbol, ts, count(*) AS n FROM predictions "
+            "      WHERE timeframe = :tf AND ts >= :t GROUP BY symbol, ts) g"
+        ), {"b": SINGLETON, "tf": target, "t": window_start})).one()
+        due = bars_due(window_start, now, bar_s)
+        attest = {site: spawn_attests(spawn, site) for site in SITES}
+        once = "YES"
+        if dup.btc_dup or any(ok is False for ok, _w in attest.values()):
+            once = "NO"
+        elif dup.btc_bars == 0:
+            once = "NO ROWS"
+        elif any(ok is None for ok, _w in attest.values()):
+            once = "UNATTESTED"
+        print(f"[5] {SINGLETON} EXACTLY ONCE on {target}, since {window_start.isoformat(timespec='minutes')}: {once}")
+        print(f"    its bars written {dup.btc_bars} of {due} due; bar-opens with >1 row: {dup.btc_dup} "
+              f"(all symbols: {dup.dup} of {dup.groups}; baseline {BASELINE_DUP_GROUPS})")
+        ka_excluded = 1 if SINGLETON in spot_pairs else 0
+        ka_expected = len(spot_pairs) - ka_excluded
+        ka_children = ka.get("children")
+        print(f"    keepalive: spot cohorts {len(spot_pairs)} - excluded {ka_excluded} (singleton) = "
+              f"{ka_expected} expected; heartbeat children {ka_children}; unexplained "
+              f"{'n/a' if ka_children is None else ka_children - ka_expected} "
+              f"(+ = retained open positions or a duplicate; - = unresolved/failed spawns)")
+        for site in SITES:
+            print(f"    {site} start log: {attest[site][1]}")
+
+        # [7]/[8] inputs, by state -------------------------------------------
         sends: list = []
         others: list = []
+        carry = 0
         if flip_at is not None:
             sends = (await s.execute(sa.text(
                 "SELECT created_at, ts FROM dispatch_decisions "
@@ -264,15 +570,70 @@ async def main() -> int:
                 "SELECT outcome, count(*) FROM dispatch_decisions "
                 "WHERE timeframe = :tf AND created_at >= :f GROUP BY outcome ORDER BY 2 DESC"
             ), {"tf": LANE, "f": flip_at})).all()
+            carry = (await s.execute(sa.text(
+                "SELECT count(*) FROM dispatch_decisions WHERE timeframe = :o "
+                "AND outcome = 'sent_telegram' AND created_at >= :f - interval '12 hours' "
+                "AND created_at < :f"
+            ), {"o": BASE_LANE, "f": flip_at})).scalar_one()
+        rv: dict[str, object] = {}
+        if revert_at is not None:
+            rv["rows_1h"] = tuple((await s.execute(sa.text(
+                "SELECT count(*), count(DISTINCT symbol) FROM predictions "
+                "WHERE timeframe = :b AND ts >= :r"
+            ), {"b": BASE_LANE, "r": revert_at - timedelta(seconds=BASE_LANE_SECONDS)})).one())
+            rv["sent_1h"] = (await s.execute(sa.text(
+                "SELECT count(*) FROM dispatch_decisions WHERE timeframe = :b "
+                "AND outcome = 'sent_telegram' AND created_at >= :r"
+            ), {"b": BASE_LANE, "r": revert_at})).scalar_one()
+            rv["suppressors_15m"] = (await s.execute(sa.text(
+                "SELECT count(*) FROM dispatch_decisions WHERE timeframe = :tf "
+                "AND outcome = 'sent_telegram' AND created_at >= :r - interval '12 hours' "
+                "AND created_at < :r"
+            ), {"tf": LANE, "r": revert_at})).scalar_one()
 
-    # ---- verdicts ---------------------------------------------------------
+    # [6] per site, never aggregated -------------------------------------------
     print()
-    if flip_at is not None:
+    print(f"[6] PER SITE (!! = not on the target lane {target})")
+    ka_log = (spawn or {}).get("ws_keepalive") or {}
+    fp_log = (spawn or {}).get("futures_poll") or {}
+    rows: list[tuple[str, str, object, str, str]] = [
+        ("host .env", "grep on the host (DECLARED)",
+         None if host_env is None else host_env.get("LIVE_LANE_TIMEFRAME", BASE_LANE), "-", "-"),
+        ("container env", "docker inspect (as CREATED)",
+         None if cont_env is None else cont_env.get("LIVE_LANE_TIMEFRAME", BASE_LANE), "-", "-"),
+        ("Settings", "fresh interpreter (NOT running)", lane_setting, "-", "-"),
+        ("keepalive fleet", "its own heartbeat", ka.get("timeframe"), f"children {ka_children}",
+         f"spot {len(spot_pairs)}, excluded {ka_excluded} (singleton), unexplained "
+         f"{'n/a' if ka_children is None else ka_children - ka_expected}"),
+        ("keepalive log", "its own start lines", (ka_log.get("supervisor_tfs") or [None])[-1],
+         f"{ka_log.get('pairs')} pairs started, tfs {ka_log.get('tfs')}", attest["ws_keepalive"][1]),
+        ("futures_poll fleet", "its own heartbeat", fp.get("timeframe"),
+         f"children {fp.get('children')}, producing {fp.get('children_producing')}",
+         f"cohort {len(fut_pairs)}, dead {len(fp.get('dead_symbols') or [])}, unexplained "
+         f"{'n/a' if fp.get('children') is None else fp.get('children') - len(fut_pairs)}"),
+        ("futures_poll log", "its own start lines", (fp_log.get("supervisor_tfs") or [None])[-1],
+         f"{fp_log.get('pairs')} pairs started, tfs {fp_log.get('tfs')}", attest["futures_poll"][1]),
+        ("BTC singleton", "its rows closing after the change", btc_read,
+         f"{dup.btc_bars} of {due} bars due", f"bar-opens with >1 row {dup.btc_dup}"),
+        ("healer C3", "its own heartbeat view" if c3v is not None else "fresh interpreter (fallback)",
+         c3_lane, f"expected {c3_expected if c3v is not None else len(fresh_expected)}",
+         f"independent {independent}: "
+         f"{'MATCH' if c3_match else ('in boot grace' if c3_match is None else 'MISMATCH')}"),
+    ]
+    for site, via, lane, agg, excl in rows:
+        print(f"    {_flag(lane, target)} {site:18s} {via:34s} lane={str(lane):7s} {agg:34s} {excl}")
+
+    # ---- verdicts, by state ----------------------------------------------------
+    print()
+    if state == "FLIPPED" and flip_at is not None:
         vt = volume_trigger([r.created_at for r in sends], flip_at, now)
         reach = sum(n for o, n in others if o in ("sent_telegram", "suppressed_telegram_dedup"))
         supp = sum(n for o, n in others if o == "suppressed_telegram_dedup")
-        print(f"[5] VOLUME, {LANE} decisions since the flip ({vt['elapsed_h']:.1f}h elapsed"
+        print(f"[7] VOLUME, {LANE} decisions since the flip ({vt['elapsed_h']:.1f}h elapsed"
               f"{'' if vt['complete'] else ', 24h NOT yet complete'})")
+        print(f"    READ AS: {volume_readability(vt['elapsed_h'])}")
+        print(f"    carry-over: {carry} {BASE_LANE} cards sent in the 12h before the flip, each "
+              f"suppressing its (symbol, direction) on {LANE} until 12h after it was sent")
         print(f"    all outcomes: {[(o, n) for o, n in others]}")
         print(f"    window A [0h,24h) sent = {vt['window_a']}   "
               f"window B [12h,24h) sent = {vt['window_b']} -> {vt['window_b_per_day']}/day")
@@ -285,13 +646,11 @@ async def main() -> int:
         closes = [r.ts + timedelta(seconds=LANE_SECONDS) for r in sends if r.ts is not None]
         share = off_hour_share(closes)
         print()
-        print(f"[6] LATENCY, bar close -> decision row, {LANE} sends: n={len(lat)} "
+        print(f"[8] LATENCY, bar close -> decision row, {LANE} sends: n={len(lat)} "
               f"(excluded {n_null_ts} with no bar ts)")
         print(f"    median {med if med is None else round(med, 2)}s  p90 "
               f"{p90 if p90 is None else round(p90, 2)}s   (1h baseline, same stage: "
               f"{BASELINE_1H_MEDIAN_S}s / {BASELINE_1H_P90_S}s)")
-        print(f"    bar-wait: a {LANE} bar closes every 15 min, so a setup waits 7.5 min on "
-              f"average (up to 15) instead of 30 (up to 60) -- up to 45 min earlier")
         print(f"    share of sends on :15/:30/:45 closes = "
               f"{'n/a' if share is None else f'{share:.0%}'} (15m signature; 1h lane = 0%)")
         if vt["fired_a"] or vt["fired_b"]:
@@ -300,30 +659,76 @@ async def main() -> int:
             verdicts.append(f"latency median {med:.1f}s > {LATENCY_INVESTIGATE_MEDIAN_S:.0f}s -> investigate")
         if share is not None and len(closes) >= 8 and share < MIN_OFF_HOUR_SHARE:
             verdicts.append("TRIGGER 3: sends are not coming off 15m closes -> flip did not take")
+        if c3_lane != LANE:
+            verdicts.append(f"TRIGGER 2 FIRED: C3 lane is {c3_lane}, not {LANE} -> RECOMMEND IMMEDIATE REVERT")
+        elif c3_match is False:
+            verdicts.append("TRIGGER 2 FIRED: C3's expected set != fleet + singleton "
+                            "-> RECOMMEND IMMEDIATE REVERT")
+        if c3_crit_since_flip:
+            verdicts.append("TRIGGER 2 FIRED: C3 CRITICAL since the flip (the lane is not producing) "
+                            "-> RECOMMEND IMMEDIATE REVERT")
+        if stale_1h[0]:
+            verdicts.append(f"TRIGGER 3: {stale_1h[0]} {BASE_LANE} rows more than 1h after the flip "
+                            "-> a worker was left on 1h; read the running object")
+    elif state == "REVERTED" and revert_at is not None:
+        hrs = (now - revert_at).total_seconds() / 3600
+        print(f"[7] REVERTED at ~{revert_at.isoformat(timespec='minutes')} ({hrs:.1f}h ago)")
+        print("    DEDUP MIRROR: the gate keys on (symbol, direction) with no timeframe. The "
+              f"{rv['suppressors_15m']} {LANE} cards sent in the 12h before the revert each suppress "
+              f"their (symbol, direction) on {BASE_LANE} until 12h after they were sent. A quiet "
+              f"{BASE_LANE} stream for up to 12h after a revert is the mirror of the flip's carry-over, "
+              "NOT the revert failing. Read the revert from the lane reads and from 1h ROWS, never from sends.")
+        print(f"    READ AS: {volume_readability(hrs)}")
+        print(f"    {BASE_LANE} rows since the revert: {rv['rows_1h'][0]} rows, {rv['rows_1h'][1]} symbols "
+              f"(beside {independent} expected; first due at the next :00 close + ~1 min)")
+        print(f"    {BASE_LANE} cards sent since the revert: {rv['sent_1h']}")
+        # (15m bars still being written after a revert cannot reach this
+        # branch: an active 15m run reads as FLIPPED, and its 1h lane reads
+        # then fail the per-site check below.)
+        if (now - revert_at).total_seconds() > BASE_LANE_SECONDS + FIRST_BAR_DUE_SECONDS and not rv["rows_1h"][0]:
+            verdicts.append(f"REVERT: no {BASE_LANE} rows over an hour after the revert -> the 1h lane is "
+                            "not producing; read the running object")
+    elif state == "STOPPED":
+        verdicts.append(f"TRIGGER 2 FIRED: every running read is {LANE} but no {LANE} bar is being "
+                        f"written (none within {FIRST_BAR_DUE_SECONDS}s of the container start, or "
+                        f"the last run ended over {STOPPED_AFTER_SECONDS}s ago) -> the lane is not "
+                        "producing -> RECOMMEND IMMEDIATE REVERT"
+                        + ("" if started_at is not None else
+                           " (container start NOT provided: if the flip is under 20 min old, "
+                           "re-run via the workflow)"))
+    elif state == "FLIP_PENDING" and started_at is not None:
+        print(f"[7] FLIP PENDING: container started {_age(now, started_at)}; the first {LANE} rows are "
+              f"due by {(started_at + timedelta(seconds=FIRST_BAR_DUE_SECONDS)).isoformat(timespec='seconds')}")
+    elif state == "MIXED":
+        verdicts.append(f"TRIGGER 3: the running reads disagree {reads} -> read the running object")
 
+    # Every site that reported, except the two DECLARED/CREATED env reads
+    # ([0] compares those against each other). A site that has not
+    # reported yet (None) is not counted as wrong -- STOPPED and the
+    # healer-heartbeat check own silence.
+    wrong = {site: lane for site, _via, lane, _a, _e in rows
+             if lane is not None and lane != target
+             and site not in ("host .env", "container env")}
+    if wrong and state in ("FLIPPED", "FLIP_PENDING", "REVERTED", "NOT_FLIPPED"):
+        verdicts.append(f"TRIGGER 3: not every site is on {target}: {wrong} -> read the running object")
+    if once == "NO":
+        verdicts.append(f"TRIGGER 3: {SINGLETON} is NOT exactly once on {target} -> two writers on one "
+                        "pair; read the running object")
     hb_heal = hb.get("healer_detector_task")
     if hb_heal is None or (now - hb_heal.beat_at).total_seconds() > 2 * HEALER_TICK_SECONDS \
             or hb_heal.last_status != "ok":
         verdicts.append("TRIGGER 2 FIRED: healer not reporting -> RECOMMEND IMMEDIATE REVERT")
-    if flip_at is not None:
-        if c3_tf != LANE or not expected or {tf for _s, tf in expected} != {LANE} or not c3_match:
-            verdicts.append("TRIGGER 2 FIRED: C3 capacity not on the 15m lane -> RECOMMEND IMMEDIATE REVERT")
-        if c3_crit_since_flip:
-            verdicts.append("TRIGGER 2 FIRED: C3 CRITICAL since the flip (the lane is not producing) "
-                            "-> RECOMMEND IMMEDIATE REVERT")
-        lane_reads = {"setting": lane_setting, **sup_tfs,
-                      "BTC singleton": None if btc is None else btc.timeframe}
-        wrong = {k: v for k, v in lane_reads.items() if v != LANE}
-        if wrong:
-            verdicts.append(f"TRIGGER 3: lane read-back not 15m everywhere {wrong} -> flip did not take")
     print()
-    print("=" * 92)
-    print("VERDICTS: " + ("none fired" if not verdicts else ""))
+    print("=" * 100)
+    print(f"STATE {state}. VERDICTS: " + ("none fired" if not verdicts else ""))
     for v in verdicts:
         print(f"  !! {v}")
-    print("=" * 92)
+    print("=" * 100)
     return 0
 
 
 if __name__ == "__main__":
+    if "--spawn-log" in sys.argv:
+        print(json.dumps(spawn_log_summary(sys.stdin)))
+        raise SystemExit(0)
     raise SystemExit(asyncio.run(main()))
