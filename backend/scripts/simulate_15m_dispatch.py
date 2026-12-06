@@ -161,6 +161,47 @@ def _fmt(res: dict, days: int) -> str:
     )
 
 
+# PRE-REGISTERED 2026-12-06, before the per-bar replay was first run, and
+# not to be moved after it: the per-bar replay REPRODUCES the 1h lane if
+# its SENT count and its reaching_dedup count are EACH within +/-10% of
+# what dispatch_decisions observed over the same 30 days. Inside that, the
+# replay logic is validated and the shadow calibration's 4.5x gap is the
+# INPUT stream. Outside it, the replay itself is wrong and nothing this
+# script prints about 15m means anything.
+PERBAR_TOLERANCE = 0.10
+
+
+def l2_effective_magnitude(
+    direction: str, final_score: float, l2_dir: object, l2_conf: object,
+    *, enabled: bool, min_conf: float, boost: float, penalty: float,
+) -> float:
+    """The magnitude the entry_quality gate compares to the bar, L2 applied.
+
+    Uses production's OWN agree/oppose predicates, so what counts as
+    agreement (direction match, confidence >= min, NEUTRAL never opposing,
+    None never counting) cannot drift from the gate. The arithmetic mirrors
+    _check_min_score: LONG compares entry_score, SHORT compares
+    -entry_score, a boost is min(1, m + boost), a penalty max(-1, m - penalty).
+    A test pins pass/fail equivalence against _check_min_score itself.
+    """
+    from types import SimpleNamespace
+
+    from app.core.gates.entry_quality import (
+        _layer2_agrees_with_signal,
+        _layer2_opposes_signal,
+    )
+
+    mag = float(final_score) if direction == "LONG" else -float(final_score)
+    if not enabled:
+        return mag
+    sig = SimpleNamespace(layer2_direction=l2_dir, layer2_confidence=l2_conf)
+    if _layer2_agrees_with_signal(direction, sig, min_conf):
+        return min(1.0, mag + boost)
+    if _layer2_opposes_signal(direction, sig, min_conf):
+        return max(-1.0, mag - penalty)
+    return mag
+
+
 async def main() -> int:
     import datetime as dt
 
@@ -268,6 +309,123 @@ async def main() -> int:
           f"sent-symbols -- part of any gap is universe, not thinning")
     print()
 
+    # ---- CALIBRATION B: the per-bar 1h stream, L2 replayed EXACTLY ---------
+    # predictions is the stream production actually evaluates: one row per
+    # (symbol, 1h bar) for the live fleet plus the BTC singleton, the same
+    # population dispatch_decisions records. layer_scores['2'] carries L2's
+    # direction and confidence, so the boost is REPLAYED, not bracketed.
+    # This is the equality test the shadow calibration could not be.
+    from app.config import get_settings
+
+    st = get_settings()
+    l2cfg = {
+        "enabled": bool(st.PATTERN_BOOST_ENABLED),
+        "min_conf": float(st.PATTERN_BOOST_MIN_CONFIDENCE),
+        "boost": float(st.PATTERN_BOOST_AMOUNT),
+        "penalty": float(st.PATTERN_PENALTY_AMOUNT),
+    }
+    bar_long, bar_short = st.MIN_ENTRY_SCORE_LONG, st.MIN_ENTRY_SCORE_SHORT
+    print("-" * 96)
+    print("CALIBRATION B -- per-bar 1h predictions, L2 replayed exactly, vs OBSERVED")
+    print("-" * 96)
+    print(f"  container settings: MIN_ENTRY_SCORE_LONG={bar_long} "
+          f"MIN_ENTRY_SCORE_SHORT={bar_short} DISABLE_SHORT_SIGNALS="
+          f"{st.DISABLE_SHORT_SIGNALS} L2={l2cfg} "
+          f"MTF_MIN_AGREEMENT_1H={st.MTF_MIN_AGREEMENT_1H} "
+          f"MTF_HIGHER_TF_VETO={st.MTF_HIGHER_TF_VETO} "
+          f"TELEGRAM_DEDUP_COOLDOWN_HOURS={st.TELEGRAM_DEDUP_COOLDOWN_HOURS}")
+    mismatch = []
+    if bar_long != bar_short:
+        mismatch.append("LONG and SHORT bars differ; the replay applies ONE bar")
+    if int(st.MTF_MIN_AGREEMENT_1H) != MTF_MIN_AGREEMENT:
+        mismatch.append(f"MTF_MIN_AGREEMENT_1H != replayed {MTF_MIN_AGREEMENT}")
+    if not st.MTF_HIGHER_TF_VETO:
+        mismatch.append("veto OFF in the container but replayed ON")
+    if float(st.TELEGRAM_DEDUP_COOLDOWN_HOURS or 0) != DEDUP_HOURS:
+        mismatch.append(f"dedup != replayed {DEDUP_HOURS}h")
+    if st.DISABLE_SHORT_SIGNALS:
+        mismatch.append("shorts disabled in the container but replayed")
+    for m in mismatch:
+        print(f"  !! REPLAY/CONTAINER MISMATCH: {m}")
+    async with session_factory() as s:
+        praw = (await s.execute(sa.text(
+            "SELECT symbol, ts, final_score, direction, mtf_agreement, "
+            "       mtf_directions_json, layer_scores -> '2' AS l2 "
+            "FROM predictions "
+            "WHERE timeframe = '1h' AND ts > now() - interval '30 days' "
+            "ORDER BY ts, id"
+        ))).all()
+        n_decisions = (await s.execute(sa.text(
+            "SELECT count(*) FROM dispatch_decisions "
+            "WHERE timeframe = '1h' AND created_at > now() - interval '30 days'"
+        ))).scalar_one()
+    pexcl = {"null_score": 0, "neutral": 0, "bad_json": 0}
+    pure_rows: list[dict] = []
+    l2_rows: list[dict] = []
+    seen_keys: set[tuple[str, object]] = set()
+    dup_keys = 0
+    for r in praw:
+        if r.final_score is None:
+            pexcl["null_score"] += 1
+            continue
+        if r.direction not in ("LONG", "SHORT"):
+            # aggregator NEUTRAL band: no proposal, no decision row
+            pexcl["neutral"] += 1
+            continue
+        dirs = r.mtf_directions_json
+        if isinstance(dirs, str):
+            try:
+                dirs = json.loads(dirs)
+            except ValueError:
+                pexcl["bad_json"] += 1
+                dirs = None
+        l2 = r.l2
+        if isinstance(l2, str):
+            l2 = json.loads(l2)
+        l2_dir = l2.get("direction") if isinstance(l2, dict) else None
+        l2_conf = l2.get("confidence") if isinstance(l2, dict) else None
+        ts = r.ts if r.ts.tzinfo is not None else r.ts.replace(tzinfo=dt.timezone.utc)
+        if (r.symbol, ts) in seen_keys:
+            dup_keys += 1
+        seen_keys.add((r.symbol, ts))
+        base = {"symbol": r.symbol, "direction": r.direction, "opened_at": ts,
+                "mtf_agreement": r.mtf_agreement, "dirs": dirs}
+        pure_rows.append({**base, "score": abs(float(r.final_score))})
+        l2_rows.append({**base, "score": l2_effective_magnitude(
+            r.direction, float(r.final_score), l2_dir, l2_conf, **l2cfg)})
+    n_dir = len(l2_rows)
+    print(f"  predictions 1h, 30d: {len(praw)} rows, {n_dir} directional "
+          f"({n_dir/30:.1f}/d) over {len({r['symbol'] for r in l2_rows})} symbols; "
+          f"excluded {pexcl}; duplicate (symbol, ts): {dup_keys}")
+    print(f"  dispatch_decisions 1h, same window: {n_decisions} rows "
+          f"({n_decisions/30:.1f}/d) -- every directional prediction should be one")
+    cal_bar = float(bar_long) if bar_long is not None else 0.36
+    pb = simulate(l2_rows, cal_bar)
+    print("  per-bar, L2 exact  " + _fmt(pb, 30).lstrip())
+    print(f"  OBSERVED           reach {o['reaching_dedup']:5d} ({o['reaching_dedup']/30:6.2f}/d)"
+          f"  SENT {o['sent']:5d} = {o['sent']/30:6.2f}/d"
+          f"  dedup-supp {100.0*(o['reaching_dedup']-o['sent'])/max(1, o['reaching_dedup']):5.1f}%"
+          f"  syms {o['sent_symbols']:3d}")
+    r_sent = pb["sent"] / o["sent"] if o["sent"] else float("nan")
+    r_reach = pb["reaching_dedup"] / o["reaching_dedup"] if o["reaching_dedup"] else float("nan")
+    ok = (abs(r_sent - 1.0) <= PERBAR_TOLERANCE and abs(r_reach - 1.0) <= PERBAR_TOLERANCE)
+    print(f"  PRE-REGISTERED (+/-{PERBAR_TOLERANCE:.0%} on SENT and on reach): "
+          f"sim/obs SENT {r_sent:.3f}, reach {r_reach:.3f} -> "
+          f"{'REPRODUCES the 1h lane' if ok else 'DOES NOT REPRODUCE the 1h lane'}")
+    print()
+    print("  THRESHOLD SHAPE -- sent/day at each T, and as a fraction of T=0.36:")
+    shapes = {
+        "per-bar 1h, L2 exact": l2_rows,
+        "per-bar 1h, pure score": pure_rows,
+        "shadow 1h, pure score": rows1h,
+    }
+    for name, rs in shapes.items():
+        at = {t: simulate(rs, t)["sent"] for t in THRESHOLDS}
+        ref036 = at[0.36] or 1
+        cells = "  ".join(f"{t:.2f}:{at[t]/30:6.2f} ({at[t]/ref036:4.2f})" for t in THRESHOLDS)
+        print(f"  {name:24s} {cells}")
+    print()
+
     # ---- THE 15m SWEEP ----------------------------------------------------
     for days in WINDOWS_DAYS:
         rows, excl = await load("15m", days)
@@ -283,6 +441,10 @@ async def main() -> int:
             per_day = res["sent"] / days
             if best is None or abs(per_day - TARGET_PER_DAY) < abs(best[1] - TARGET_PER_DAY):
                 best = (t, per_day)
+        at = {t: simulate(rows, t)["sent"] for t in THRESHOLDS}
+        ref036 = at[0.36] or 1
+        print("  shape vs T=0.36: " + "  ".join(
+            f"{t:.2f}:{at[t]/ref036:4.2f}" for t in THRESHOLDS))
         print()
         print(f"L2 BRACKET at each T (sent/day): [all boosted = T-{BOOST} | all penalised = T+{PENALTY}]")
         for t in THRESHOLDS:
