@@ -42,9 +42,7 @@ from app.healer.findings import (
     upsert_known_error_type,
 )
 from app.rl.checkpoints import get_active_policy_and_checkpoint
-from app.shadow.universe import load_current_universe
 from app.ws.keepalive import (
-    KEEPALIVE_TOP_N,
     to_pair,
 )
 
@@ -364,69 +362,134 @@ def _c3_singleton_pairs() -> set[tuple[str, str]]:
 async def _load_expected_prediction_pairs(
     session: AsyncSession,
 ) -> set[tuple[str, str]]:
-    """C3 helper: return the set of (symbol, timeframe) pairs the live
-    prediction stack is EXPECTED to produce.
+    """C3 helper: the (symbol, timeframe) pairs the live stack is EXPECTED to write.
 
-    Mirrors INTENT, not runtime state — reads the same universe source
-    and shares the same top-N constant the fleet uses, so C3 asks "did
-    every symbol that SHOULD have a prediction get one?" A runtime-state
-    mirror (e.g. reading ws_keepalive_task's children list) would go
-    silent about the very failure C3 exists to catch: a child that
-    failed to spawn drops out of the runtime set and its absence looks
-    normal.
+    Mirrors INTENT, not runtime state -- reads the same table the fleet
+    selects from, so C3 asks "did every symbol that SHOULD have a
+    prediction get one?". A runtime-state mirror (e.g. reading
+    ws_keepalive_task's children list) would go silent about the very
+    failure C3 exists to catch: a child that failed to spawn drops out of
+    the runtime set and its absence looks normal.
 
-    Composition:
-      * Fleet (ws_keepalive_task): top-``KEEPALIVE_TOP_N`` universe
-        symbols on the CONFIGURED lane timeframe = 20 pairs, one
-        per symbol at whatever timeframe the lane runs -- NOT
-        hardcoded 1h, which is what made this model silent at 15m.
-        Minus the singleton's symbols (``DEFAULT_EXCLUDE``,
-        BTC/USDT, handled by live_worker).
-      * Singleton (live_worker): the pairs the fleet excludes. Adding
-        them back ensures BTC is expected even on the (rare) day it
-        drops out of top-20 by rank — the singleton runs on it
-        regardless.
+    THE POPULATION IS live_fleet_universe, ALL COHORTS (2026-12-06). This
+    used to be `asset_universe` top-``KEEPALIVE_TOP_N`` by rank -- the
+    selection the fleet used until Phase 4 Task 5b moved keepalive to the
+    liquidity-floor selector, which has no rank cutoff (keepalive.py says
+    so). C3 was never moved with it. Measured on prod 2026-12-06 08:32Z:
+    expected set 20 pairs, actual fleet 51 symbols, overlap 16 -- C3 was
+    blind to 35 of 51 running symbols (68.6%), including every
+    futures_poll symbol, while paging every 6h on three it should never
+    have watched (ADA, PEPE, U; 29h to 98 days stale, 171 warnings in 30d).
 
-    Result: `(fleet_pairs) ∪ _c3_singleton_pairs()`, the latter being
-    DEFAULT_EXCLUDE's symbols at the lane's timeframe. When BTC is in top-20
-    (usually rank 1), that's exactly ``KEEPALIVE_TOP_N`` pairs; when
-    BTC drops out, it's ``KEEPALIVE_TOP_N + |DEFAULT_EXCLUDE|``.
+    Calls the DEPLOYED loader rather than restating its query, so the
+    expected set is the fleet's own population by construction and cannot
+    drift from it a second time.
 
-    Ranks 21-30 are OUT OF SCOPE by design — ratified 2026-07-28 per
-    ``docs/superpowers/decisions/2026-07-28-fleet-cap-top-20-ratified.md``.
-    Their absence from this set is intentional; C3 will not flag them
-    even though the shadow_worker subscribes to all 30 for shadow-only
-    trades. See the decision doc for the +EV analysis + reversal
-    criteria.
+    Composition: every fleet symbol at the lane timeframe, unioned with the
+    singleton's pairs (`_c3_singleton_pairs`) -- the singleton runs BTC
+    whether or not BTC is in the fleet snapshot, and the keepalive fleet
+    excludes it, so the union is what keeps BTC watched on both kinds of
+    day.
 
-    Returns an empty set only on universe-query failure (logged); the
-    caller treats empty as an anomaly, not silent skip.
+    Returns an empty set only on query failure or an empty fleet (logged);
+    the caller treats empty as an anomaly, never as a silent skip.
     """
+    from app.shadow.live_fleet_universe import load_live_fleet_universe
+
     try:
-        entries = await load_current_universe(session)
+        entries = await load_live_fleet_universe(session)
     except Exception as e:  # noqa: BLE001
-        log.warning("healer C3: load_current_universe failed: %s", e)
+        log.warning("healer C3: load_live_fleet_universe failed: %s", e)
         return set()
 
-    # Empty universe → empty result; caller's empty-universe guard
-    # fires the anomaly finding. Do NOT return DEFAULT_EXCLUDE alone
-    # here — the singleton alone isn't a "healthy" state, and the
-    # operator needs the alarm.
+    # Empty fleet -> empty result; the caller's empty-input guard fires.
+    # Do NOT return the singleton pairs alone -- the singleton alone is not
+    # a healthy fleet, and the operator needs the alarm.
     if not entries:
         return set()
 
-    # Fleet slice — imports KEEPALIVE_TOP_N so any future retune of the
-    # cap flows here automatically (one source of truth).
     lane_tf = _c3_lane_timeframe()
     fleet_pairs: set[tuple[str, str]] = {
-        (to_pair(e.symbol), lane_tf)
-        for e in entries[:KEEPALIVE_TOP_N]
+        (to_pair(e.symbol), lane_tf) for e in entries
     }
-    # Union with DEFAULT_EXCLUDE (the singleton's pairs) — fleet's
-    # excluded set IS the singleton's covered set by construction, so
-    # this restores the singleton's expectation without hard-coding
-    # BTC/USDT/1h in a second place.
     return fleet_pairs | _c3_singleton_pairs()
+
+
+def _as_aware(ts: object) -> datetime | None:
+    """A DB timestamp as an aware UTC datetime (SQLite hands back strings)."""
+    if ts is None:
+        return None
+    if isinstance(ts, str):
+        ts = datetime.fromisoformat(ts.replace("Z", "+00:00"))
+    assert isinstance(ts, datetime)
+    return ts if ts.tzinfo is not None else ts.replace(tzinfo=timezone.utc)
+
+
+def _c3_fleet_pickup_seconds() -> int:
+    """Longest a supervisor can take to NOTICE a new fleet symbol, read late.
+
+    A symbol that joins live_fleet_universe has no child until keepalive or
+    futures_poll re-reads the snapshot, every *_REFRESH_SECONDS -- and only
+    then does its first bar close. The never-reported grace has to cover
+    that pickup ON TOP of the normal staleness allowance. Keying it on the
+    allowance alone (the first version) gave 1800s at 15m against a
+    4500s worst case: a false never-reported warning after every fleet
+    refresh that added a symbol. Read through the module objects so a
+    retune of either refresh flows here without a second edit.
+    """
+    from app.ws import futures_poll, keepalive
+
+    return max(
+        int(keepalive.KEEPALIVE_REFRESH_SECONDS),
+        int(futures_poll.FUTURES_POLL_REFRESH_SECONDS),
+    )
+
+
+async def _c3_fleet_grace_pairs(
+    session: AsyncSession, *, now: datetime, threshold_seconds: float,
+) -> set[str]:
+    """Slash-form symbols excused from never-reported on THIS tick.
+
+    A symbol that joined the fleet in the latest snapshot spawns its child
+    on the next keepalive refresh and writes its first row at the next bar
+    close, so for a short window it is legitimately absent. Flagging it
+    would be a standing false positive after every refresh.
+
+    THE GRACE IS PER SYMBOL, NOT PER SNAPSHOT, and that is the design
+    choice. A blanket "skip never-reported while the latest snapshot is
+    young" would also excuse every long-standing member for that window:
+    the fleet refreshes roughly every 7h (prod snapshot times, 2026-12-04
+    to 12-06), so at 1h that is ~2h of blindness ~3.4 times a day. Here
+    only symbols present in the latest snapshot AND absent from the
+    previous one are excused, and only until the latest snapshot is older
+    than `threshold_seconds` -- which the caller sets to the staleness
+    allowance PLUS the supervisors' pickup time (_c3_fleet_pickup_seconds).
+
+    The singleton is never in this set -- it is not in the snapshot at all,
+    so a fleet refresh can excuse nothing about it.
+    """
+    snaps = (await session.execute(sa.text(
+        "SELECT DISTINCT snapshot_at FROM live_fleet_universe "
+        "ORDER BY snapshot_at DESC LIMIT 2"
+    ))).all()
+    if not snaps:
+        return set()
+    latest = _as_aware(snaps[0].snapshot_at)
+    if latest is None or (now - latest).total_seconds() >= threshold_seconds:
+        return set()
+    latest_syms = {
+        r.symbol for r in (await session.execute(sa.text(
+            "SELECT symbol FROM live_fleet_universe WHERE snapshot_at = :t"
+        ), {"t": snaps[0].snapshot_at})).all()
+    }
+    prev_syms: set[str] = set()
+    if len(snaps) > 1:
+        prev_syms = {
+            r.symbol for r in (await session.execute(sa.text(
+                "SELECT symbol FROM live_fleet_universe WHERE snapshot_at = :t"
+            ), {"t": snaps[1].snapshot_at})).all()
+        }
+    return {to_pair(sym) for sym in latest_syms - prev_syms}
 
 
 async def detect_per_symbol_prediction_freshness(
@@ -461,16 +524,14 @@ async def detect_per_symbol_prediction_freshness(
     now = datetime.now(timezone.utc)
     try:
         async with session_factory() as session:
-            # Scope fix (2026-07-28, post prod-promotion #28):
-            # narrow the freshness scan from "all universe symbols" to
-            # "symbols the fleet+singleton are EXPECTED to write
-            # predictions for" = top-KEEPALIVE_TOP_N slice ∪ singleton.
-            # Ranks 21-30 are out-of-scope by ratified decision — see
-            # docs/superpowers/decisions/2026-07-28-fleet-cap-top-20-
-            # ratified.md. Prior universe-wide scope produced ~10
-            # permanent false-positive warnings/tick (LINK/UNI/LTC/etc.
-            # correctly detected as prediction-less, but there is no
-            # WS child to restart for them by architectural design).
+            # SCOPE = the running fleet (live_fleet_universe, all cohorts)
+            # at the lane timeframe, plus the singleton. Twice now the
+            # scope has been a PROXY for the fleet -- "all universe
+            # symbols", then "asset_universe top-20" -- and both times the
+            # proxy drifted from the fleet and produced permanent false
+            # positives (LINK/UNI/LTC 2026-07-27; ADA/PEPE/U, ~97 days to
+            # 2026-12-06) while missing real symbols. See
+            # _load_expected_prediction_pairs.
             expected_pairs = await _load_expected_prediction_pairs(session)
             # Empty-universe guard: NEVER silently pass. A detector that
             # goes quiet because its input vanished is the worst failure
@@ -483,14 +544,14 @@ async def detect_per_symbol_prediction_freshness(
                     severity="warning",
                     summary=(
                         "C3 anomaly: expected-prediction set is empty. "
-                        "universe_refresh_task may be down or the "
+                        "the live-fleet refresh may be down or the "
                         "top-N slice is misconfigured; detector cannot "
                         "evaluate freshness this tick."
                     ),
                     details={
                         "class": "universe_input_empty",
                         "reason": (
-                            "load_current_universe returned zero "
+                            "load_live_fleet_universe returned zero "
                             "entries for MAX(snapshot_at)"
                         ),
                     },
@@ -509,6 +570,17 @@ async def detect_per_symbol_prediction_freshness(
                 ),
             )).all()
             shadow_fresh = await _shadow_worker_is_fresh(session, now=now)
+            _lane_seconds = _TF_SECONDS.get(_c3_lane_timeframe())
+            grace_pairs: set[str] = (
+                await _c3_fleet_grace_pairs(
+                    session, now=now,
+                    threshold_seconds=(
+                        _lane_seconds * C3_TIMEFRAME_MULTIPLIER
+                        + _c3_fleet_pickup_seconds()
+                    ),
+                )
+                if _lane_seconds is not None else set()
+            )
     except Exception as e:  # noqa: BLE001
         log.warning("healer C3: query failed: %s", e)
         return []
@@ -543,7 +615,33 @@ async def detect_per_symbol_prediction_freshness(
                 "timeframe": tf,
                 "age_seconds": int(age_seconds),
                 "threshold_seconds": tf_seconds * C3_TIMEFRAME_MULTIPLIER,
+                "never_reported": False,
             })
+
+    # NEVER-REPORTED PAIRS (2026-12-06). The loop above iterates rows
+    # that EXIST, so an expected pair that has never written one was
+    # never visited -- which is the failed-spawn case C3's own docstring
+    # says it exists for. Straight after a lane flip EVERY pair on the
+    # new timeframe has no rows, so this blind spot was total at exactly
+    # the moment it mattered: a whole 15m fleet failing to spawn produced
+    # ZERO findings. Missing pairs now count as stale, and count toward
+    # total_pairs, so an all-missing fleet is a universe stall and
+    # escalates to CRITICAL like any other.
+    seen = {(str(r.symbol), str(r.timeframe)) for r in rows}
+    for sym, tf in sorted(expected_pairs - seen):
+        if sym in grace_pairs:
+            continue
+        tf_seconds = _TF_SECONDS.get(tf)
+        if tf_seconds is None:
+            continue
+        total_pairs += 1
+        stale_syms.append({
+            "symbol": sym,
+            "timeframe": tf,
+            "age_seconds": None,
+            "threshold_seconds": tf_seconds * C3_TIMEFRAME_MULTIPLIER,
+            "never_reported": True,
+        })
 
     if not stale_syms:
         # Everything fresh — reset any accumulated universe_stall streak.
