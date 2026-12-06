@@ -72,11 +72,10 @@ HEARTBEAT = "SELECT beat_at FROM worker_heartbeats WHERE worker_name = :n"
 
 
 WORKER_REGISTRY: tuple[WorkerSpec, ...] = (
-    # 1. Singleton BTC/USDT @ 1h predictor. Spawned by start_background_worker()
-    #    in app/main.py with NO arguments → uses run_live_prediction defaults
-    #    (symbol_pair="BTC/USDT", timeframe="1h"). The "per-user" framing in
-    #    the prior version of this comment was aspirational and inaccurate;
-    #    there is only one instance and it's hard-coded to BTC/USDT @ 1h.
+    # 1. Singleton BTC/USDT predictor on the LIVE LANE timeframe. Spawned by
+    #    start_background_worker() in app/main.py, which (since 2026-12-06)
+    #    passes Settings.LIVE_LANE_TIMEFRAME via app.ws.lane -- default "1h".
+    #    There is only one instance, and it is BTC/USDT.
     #
     #    PR-WATCHDOG-MAX-STALENESS-TUNE (2026-05-24): cadence is exactly ONE
     #    beat per closed candle. For 1h timeframe that's 3600s between beats.
@@ -95,9 +94,16 @@ WORKER_REGISTRY: tuple[WorkerSpec, ...] = (
     #    to shrink to the FASTEST configured timeframe's natural cadence
     #    plus grace. The current value is correct ONLY while live_worker
     #    remains a 1h-only singleton.
+    #
+    #    2026-12-06: LIVE_LANE_TIMEFRAME=15m now makes it a 15m singleton.
+    #    Left at 3700s DELIBERATELY: at 15m it is ~4x loose (a stall alarms
+    #    after ~62min instead of ~17min) but it cannot cry wolf, and healer
+    #    C3 already expects ('BTC/USDT', <lane tf>) and flags it at 2x the
+    #    lane timeframe -- 30min at 15m. Tightening it per-lane is a
+    #    follow-up, not a prerequisite.
     WorkerSpec(
         name="live_worker",
-        description="Singleton BTC/USDT @ 1h WS-driven live prediction worker",
+        description="Singleton BTC/USDT WS-driven live prediction worker (LIVE_LANE_TIMEFRAME)",
         liveness_query=HEARTBEAT,
         max_staleness_seconds=3700,  # 1h candle cadence + 100s slack
         stateful=True,

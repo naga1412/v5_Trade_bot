@@ -321,20 +321,22 @@ def _c3_lane_timeframe() -> str:
     default was when the healer module loaded, so flipping the lane
     would move the fleet and leave the watchdog measuring the old
     one -- the watchdog going blind at the exact moment the system
-    changes most. Reading through the module object defers the lookup
-    to call time.
+    changes most. So it asks app.ws.lane at call time -- the same
+    function every spawn site asks, Settings.LIVE_LANE_TIMEFRAME behind
+    it -- and the healer cannot disagree with the fleet about the lane.
     """
-    from app.ws import keepalive
+    from app.ws.lane import live_lane_timeframe
 
-    return keepalive.KEEPALIVE_TIMEFRAME
+    return live_lane_timeframe()
 
 
 def _c3_singleton_pairs() -> set[tuple[str, str]]:
-    """``DEFAULT_EXCLUDE``'s symbols, retimed onto the CONFIGURED lane.
+    """The singleton's pair ON THE CONFIGURED LANE.
 
-    `DEFAULT_EXCLUDE` is `{('BTC/USDT', '1h')}` -- the symbol the
-    fleet hands to the live_worker singleton, with the timeframe
-    written in. Its whole job in C3 is to keep the singleton expected
+    It used to be keepalive's `DEFAULT_EXCLUDE`, `{('BTC/USDT', '1h')}`
+    -- the symbol the fleet hands to the live_worker singleton, with the
+    timeframe written in. Both now come from app.ws.lane, which builds
+    the fleet's exclude from the lane timeframe too. Its whole job in C3 is to keep the singleton expected
     on the rare day BTC drops out of the top-20 and the fleet slice
     stops covering it.
 
@@ -350,13 +352,13 @@ def _c3_singleton_pairs() -> set[tuple[str, str]]:
 
     The same constant caused both failure modes: silence on the pair
     that exists, and a permanent false positive on the 1h fossil that
-    nothing will refresh. Only the SYMBOLS are taken from the
-    frozenset; the timeframe comes from the lane.
+    nothing will refresh. The exclude is now built FROM the lane
+    timeframe, so the singleton pair and the fleet's exclude are one
+    value and cannot drift apart.
     """
-    from app.ws.keepalive import DEFAULT_EXCLUDE
+    from app.ws.lane import singleton_exclude
 
-    tf = _c3_lane_timeframe()
-    return {(sym, tf) for sym, _tf_at_definition in DEFAULT_EXCLUDE}
+    return set(singleton_exclude(_c3_lane_timeframe()))
 
 
 async def _load_expected_prediction_pairs(

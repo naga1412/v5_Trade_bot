@@ -85,6 +85,7 @@ from app.shadow.live_fleet_universe import (
     has_open_position,
     load_live_fleet_universe,
 )
+from app.ws.lane import live_lane_timeframe, singleton_exclude
 from app.ws.live_prediction import run_live_prediction
 
 log = logging.getLogger(__name__)
@@ -101,15 +102,18 @@ log = logging.getLogger(__name__)
 # top-20 population the fleet had stopped running. Kept only because it
 # is exported; nothing in app/ reads it.
 KEEPALIVE_TOP_N: int = 20
-KEEPALIVE_TIMEFRAME: str = "1h"
 KEEPALIVE_REFRESH_SECONDS: int = 60 * 60  # 1h (was 24h -- stale since Task 5c moved the universe refresh to 6h; see Phase 4 Task 5f)
 KEEPALIVE_HEARTBEAT_SECONDS: int = 5 * 60  # 5min
 KEEPALIVE_CHILD_BACKOFF_BASE_S: float = 5.0
 KEEPALIVE_CHILD_BACKOFF_MAX_S: float = 120.0
 
-# Subscriptions already owned by another worker — skip to avoid the
-# predictions hash chain conflicting on the same (symbol, timeframe, ts).
-DEFAULT_EXCLUDE: frozenset[tuple[str, str]] = frozenset({("BTC/USDT", "1h")})
+# The lane's timeframe is NOT a constant here any more: it is
+# Settings.LIVE_LANE_TIMEFRAME, read at spawn time through
+# app.ws.lane.live_lane_timeframe(). The subscription owned by another
+# worker (the BTC/USDT singleton) is excluded AT THAT SAME TIMEFRAME via
+# app.ws.lane.singleton_exclude(tf) -- a fixed ("BTC/USDT", "1h") stopped
+# matching the moment the lane moved, and the fleet would have spawned a
+# second BTC writer on the singleton's (symbol, timeframe).
 
 WORKER_NAME: str = "ws_keepalive_task"
 
@@ -307,8 +311,8 @@ async def _refresh_children(
 async def run_keepalive(
     session_factory: async_sessionmaker[AsyncSession],
     *,
-    timeframe: str = KEEPALIVE_TIMEFRAME,
-    exclude: frozenset[tuple[str, str]] = DEFAULT_EXCLUDE,
+    timeframe: str | None = None,
+    exclude: frozenset[tuple[str, str]] | None = None,
     refresh_seconds: int = KEEPALIVE_REFRESH_SECONDS,
     heartbeat_seconds: int = KEEPALIVE_HEARTBEAT_SECONDS,
     runner: SymbolRunner = _default_runner,
@@ -320,7 +324,15 @@ async def run_keepalive(
     ``refresh_seconds``. On each tick it heartbeats; on every Nth tick
     (where N = refresh_seconds / heartbeat_seconds) it re-reads the
     liquidity-floor-qualified fleet and reconciles the children.
+
+    ``timeframe`` and ``exclude`` default to the CONFIGURED lane, resolved
+    here at call time (``None`` means "ask app.ws.lane"), so no def-time
+    default can pin the fleet to a timeframe the setting no longer names.
     """
+    if timeframe is None:
+        timeframe = live_lane_timeframe()
+    if exclude is None:
+        exclude = singleton_exclude(timeframe)
     log.info(
         "ws_keepalive: starting (tf=%s, refresh=%ds, hb=%ds)",
         timeframe, refresh_seconds, heartbeat_seconds,
@@ -409,10 +421,8 @@ def start_keepalive_task(
 
 
 __all__ = [
-    "DEFAULT_EXCLUDE",
     "KEEPALIVE_HEARTBEAT_SECONDS",
     "KEEPALIVE_REFRESH_SECONDS",
-    "KEEPALIVE_TIMEFRAME",
     "KEEPALIVE_TOP_N",
     "WORKER_NAME",
     "run_keepalive",

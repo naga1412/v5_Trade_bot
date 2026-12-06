@@ -17,8 +17,8 @@ import pytest
 import sqlalchemy as sa
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
+from app.config import get_settings
 from app.healer import detectors as detectors_mod
-from app.ws import keepalive as keepalive_mod
 from app.healer.detectors import (
     detect_blocked_rate_anomaly,
     detect_dispatch_error_rate,
@@ -33,6 +33,29 @@ from app.rl.checkpoints import (
     get_active_policy_and_checkpoint,
     set_active,
 )
+
+
+@pytest.fixture(autouse=True)
+def _settings_cache_never_leaks():
+    """A lane flipped in one test must not survive into the next.
+
+    get_settings() is lru-cached. This fixture is autouse and requests
+    nothing, so it tears down AFTER monkeypatch has restored the env; the
+    cache is cleared then, and the next read sees the restored env.
+    """
+    yield
+    get_settings.cache_clear()
+
+
+def _set_lane(monkeypatch: pytest.MonkeyPatch, tf: str) -> None:
+    """Flip the lane the way the OPERATOR does: the env var, through Settings.
+
+    Not a patch of any module attribute. C3 must follow
+    LIVE_LANE_TIMEFRAME itself, so the tests drive that and nothing
+    downstream of it.
+    """
+    monkeypatch.setenv("LIVE_LANE_TIMEFRAME", tf)
+    get_settings.cache_clear()
 
 
 @pytest.fixture
@@ -1348,7 +1371,7 @@ async def test_c3_pages_on_a_stale_SINGLETON_at_15m(
     # invisible because the patch replaced the function under test.
     # Driving the real constant exercises the whole chain: late read
     # -> lane_tf -> fleet slice -> singleton.
-    monkeypatch.setattr(keepalive_mod, "KEEPALIVE_TIMEFRAME", "15m")
+    _set_lane(monkeypatch, "15m")
     factory = await _c3_singleton_dropped_out_at_15m()
 
     findings = await detect_per_symbol_prediction_freshness(factory)
@@ -1388,7 +1411,7 @@ async def test_c3_does_not_expect_a_pair_the_lane_cannot_produce(
     # invisible because the patch replaced the function under test.
     # Driving the real constant exercises the whole chain: late read
     # -> lane_tf -> fleet slice -> singleton.
-    monkeypatch.setattr(keepalive_mod, "KEEPALIVE_TIMEFRAME", "15m")
+    _set_lane(monkeypatch, "15m")
     alts = [f"ALT{i}USDT" for i in range(20)]
     engine = await _mk_predictions_engine(seed_universe=alts)
     factory = async_sessionmaker(engine, expire_on_commit=False)
@@ -1442,7 +1465,7 @@ async def test_c3_pages_on_a_stale_FLEET_symbol_at_15m(
     exactly one of twenty pairs is stale -- a per_symbol_drop, below the
     universe-stall ratio.
     """
-    monkeypatch.setattr(keepalive_mod, "KEEPALIVE_TIMEFRAME", "15m")
+    _set_lane(monkeypatch, "15m")
     alts = [f"ALT{i}USDT" for i in range(20)]
     engine = await _mk_predictions_engine(seed_universe=alts)
     factory = async_sessionmaker(engine, expire_on_commit=False)
@@ -1671,7 +1694,7 @@ async def test_c3_whole_15m_fleet_failing_to_spawn_is_a_UNIVERSE_STALL(
     producing nothing), so one is seeded. Hand-derived: 21 expected, 21
     never reported, ratio 1.0 >= C3_UNIVERSE_STALL_RATIO.
     """
-    monkeypatch.setattr(keepalive_mod, "KEEPALIVE_TIMEFRAME", "15m")
+    _set_lane(monkeypatch, "15m")
     fleet = [f"Z{i}USDT" for i in range(20)]
     engine = await _mk_predictions_engine(
         seed_universe=fleet, fleet_symbols=fleet,
@@ -1738,7 +1761,7 @@ async def test_c3_new_symbol_grace_covers_SUPERVISOR_PICKUP_at_15m(
     been spawned. The 120-minute case pins the other side -- the grace is
     bounded, and a child that still has no rows at 2h is a real failure.
     """
-    monkeypatch.setattr(keepalive_mod, "KEEPALIVE_TIMEFRAME", "15m")
+    _set_lane(monkeypatch, "15m")
     base = [f"G{i}USDT" for i in range(19)]
     engine = await _mk_predictions_engine(
         seed_universe=base,
