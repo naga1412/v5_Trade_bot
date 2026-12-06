@@ -94,11 +94,12 @@ log = logging.getLogger(__name__)
 # touching the supervisor's call sites.
 # KEEPALIVE_TOP_N is no longer read by this module's own selection path
 # (Phase 4 Task 5b switched _load_keepalive_symbols to the liquidity-floor
-# selector, which has no rank cutoff) — kept defined because
-# app.healer.detectors and tests/healer/test_detectors.py still import it
-# as the historical top-N constant for the C3 detector's own (separate,
-# asset_universe-based) "expected fleet" calculation. Do not delete
-# without checking those call sites first.
+# selector, which has no rank cutoff) -- and as of 2026-12-06 it is no
+# longer read by the healer either: C3 now builds its expected set from
+# live_fleet_universe, the same table this module selects from. It was
+# the healer's continued use of this constant that left C3 measuring a
+# top-20 population the fleet had stopped running. Kept only because it
+# is exported; nothing in app/ reads it.
 KEEPALIVE_TOP_N: int = 20
 KEEPALIVE_TIMEFRAME: str = "1h"
 KEEPALIVE_REFRESH_SECONDS: int = 60 * 60  # 1h (was 24h -- stale since Task 5c moved the universe refresh to 6h; see Phase 4 Task 5f)
