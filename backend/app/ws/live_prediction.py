@@ -30,6 +30,7 @@ from app.trading.execution.glue import (
     dispatch_if_eligible,
     vault_keys,
 )
+from app.ws.lane import SINGLETON_SYMBOL, live_lane_timeframe
 
 log = logging.getLogger(__name__)
 
@@ -126,8 +127,8 @@ HISTORY_SEED_BARS: int = HISTORY_SEED_BARS_1H
 
 
 async def run_live_prediction(
-    symbol_pair: str = "BTC/USDT",
-    timeframe: str = "1h",
+    symbol_pair: str,
+    timeframe: str,
     *,
     candle_source: AsyncIterator[MultiStreamCandle] | None = None,
     symbol_source: str = "established_top20",
@@ -156,6 +157,11 @@ async def run_live_prediction(
     its entire existence; see
     docs/superpowers/decisions/2026-09-01-futures-poll-seed-was-spot-only.md).
     Every other ``symbol_source`` keeps the original SPOT seed unchanged.
+
+    ``symbol_pair`` and ``timeframe`` have NO defaults, deliberately. The
+    old ``("BTC/USDT", "1h")`` defaults were how the singleton's lane got
+    decided without anyone naming it; every caller now passes both, and
+    the singleton's caller passes the configured lane (app.ws.lane).
     """
     binance_symbol = symbol_pair.replace("/", "")
 
@@ -605,4 +611,12 @@ async def _maybe_dispatch(
 
 
 def start_background_worker() -> asyncio.Task:
-    return asyncio.create_task(run_live_prediction())
+    """The BTC/USDT singleton, on the CONFIGURED lane.
+
+    Before 2026-12-06 this called run_live_prediction() with no arguments,
+    so the def-time ``timeframe: str = "1h"`` default decided the
+    singleton's lane -- the third spawn site, the one no constant named.
+    """
+    return asyncio.create_task(
+        run_live_prediction(SINGLETON_SYMBOL, live_lane_timeframe()),
+    )
