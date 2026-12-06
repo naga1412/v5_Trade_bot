@@ -30,6 +30,7 @@ from app.ops.alert_routing import alert_admin
 from app.ops.heartbeat import record_heartbeat
 from app.shadow.live_fleet_universe import LiveFleetEntry, has_open_position, load_live_fleet_universe
 from app.shadow.multi_stream import MultiStreamCandle
+from app.ws.lane import live_lane_timeframe
 from app.ws.live_prediction import run_live_prediction
 
 log = logging.getLogger(__name__)
@@ -296,7 +297,9 @@ async def futures_rest_poll_candles(
 
 WORKER_NAME: str = "futures_poll_task"
 FUTURES_POLL_SAFETY_MAX_N: int = 30  # safety valve, not the selector -- see plan doc
-FUTURES_POLL_TIMEFRAME: str = "1h"
+# No FUTURES_POLL_TIMEFRAME constant: the lane timeframe is
+# Settings.LIVE_LANE_TIMEFRAME, resolved in run_futures_poll at call
+# time through app.ws.lane.live_lane_timeframe().
 FUTURES_POLL_REFRESH_SECONDS: int = 60 * 60  # 1h (was 24h -- see keepalive.py's identical fix, Phase 4 Task 5f)
 FUTURES_POLL_HEARTBEAT_SECONDS: int = 5 * 60  # 5min
 _CHILD_BACKOFF_BASE_S: float = 5.0
@@ -544,14 +547,19 @@ def _heartbeat_details(children: dict[tuple[str, str], asyncio.Task[None]], time
 async def run_futures_poll(
     session_factory: async_sessionmaker[AsyncSession],
     *,
-    timeframe: str = FUTURES_POLL_TIMEFRAME,
+    timeframe: str | None = None,
     refresh_seconds: int = FUTURES_POLL_REFRESH_SECONDS,
     heartbeat_seconds: int = FUTURES_POLL_HEARTBEAT_SECONDS,
     runner: FuturesRunner = _default_futures_runner,
 ) -> None:
     """Main supervisor loop -- structurally identical to run_keepalive
     (app.ws.keepalive), owning a completely separate child-task set so a
-    bug here can never reach the spot-WS fleet's tasks."""
+    bug here can never reach the spot-WS fleet's tasks.
+
+    ``timeframe`` defaults to the CONFIGURED lane, resolved here at call
+    time, for the same reason as run_keepalive's."""
+    if timeframe is None:
+        timeframe = live_lane_timeframe()
     log.info(
         "futures_poll: starting (tf=%s, refresh=%ds, hb=%ds)",
         timeframe, refresh_seconds, heartbeat_seconds,

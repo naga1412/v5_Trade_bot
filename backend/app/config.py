@@ -3,6 +3,11 @@ from pydantic import field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
+# The live lanes that have been measured. Widening this is a decision,
+# not a typo fix: see LIVE_LANE_TIMEFRAME below.
+SUPPORTED_LIVE_LANE_TIMEFRAMES: tuple[str, ...] = ("1h", "15m")
+
+
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 
@@ -419,6 +424,37 @@ class Settings(BaseSettings):
             raise ValueError(
                 f"TELEGRAM_DEDUP_COOLDOWN_HOURS={v} <= 0 is not a cooldown "
                 "— use a positive hour value, or unset to disable dedup."
+            )
+        return v
+
+    # --- 15m lane (2026-12-06): the live lane's candle timeframe ---------
+    # ONE setting for every place the live lane's timeframe is decided:
+    # the keepalive spot fleet, the futures_poll fleet, the BTC/USDT
+    # singleton (start_background_worker), the fleet's singleton exclude,
+    # and healer C3's expected pairs. All of them read it through
+    # app.ws.lane.live_lane_timeframe() at SPAWN time, never through a
+    # def-time default -- a `timeframe: str = "1h"` default is exactly how
+    # the singleton would have stayed on 1h while the fleet moved.
+    #
+    # OPERATOR-ONLY ENV FLIP. Default "1h" is today's lane, so merging this
+    # changes nothing until the operator sets it. Apply with
+    # `docker compose up -d` (NOT `restart`, which keeps the container's
+    # old environment), then read it back off the running process.
+    # extra="ignore" above means a MISSPELLED NAME silently takes this
+    # default -- the validator below catches bad VALUES only, so the
+    # read-back is the only defence against a bad name.
+    #
+    # Only timeframes with a measured lane are accepted. A typo like "15M"
+    # fails the boot loudly instead of starting a lane nothing has costed.
+    LIVE_LANE_TIMEFRAME: str = "1h"
+
+    @field_validator("LIVE_LANE_TIMEFRAME")
+    @classmethod
+    def _validate_live_lane_timeframe(cls, v: str) -> str:
+        if v not in SUPPORTED_LIVE_LANE_TIMEFRAMES:
+            raise ValueError(
+                f"LIVE_LANE_TIMEFRAME={v!r} is not a supported live lane; "
+                f"use one of {SUPPORTED_LIVE_LANE_TIMEFRAMES}."
             )
         return v
 

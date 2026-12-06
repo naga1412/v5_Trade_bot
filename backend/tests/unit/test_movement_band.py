@@ -72,20 +72,19 @@ def test_omits_on_futures_poll_cohort() -> None:
         assert band_for(_Cand(symbol_source=cohort)) is not None
 
 
-def test_omits_on_15m_an_unreachable_branch_guarded_deliberately() -> None:
-    """A CURRENTLY UNREACHABLE BRANCH, ASSERTED ON PURPOSE.
+def test_omits_on_15m_the_branch_LIVE_LANE_TIMEFRAME_now_reaches() -> None:
+    """REACHABLE SINCE 2026-12-06, AND STILL OMITTED ON PURPOSE.
 
-    All three dispatch spawn paths are hardcoded to 1h -- `main.py`'s
-    `start_background_worker()` call takes no arguments so
-    `run_live_prediction`'s `timeframe: str = "1h"` default wins,
-    `keepalive.KEEPALIVE_TIMEFRAME = "1h"`, and
-    `futures_poll.FUTURES_POLL_TIMEFRAME = "1h"`. None is settings-driven,
-    so this cannot drift via `.env`; only a code change can make 15m
-    reachable.
+    Until then all three dispatch spawn paths were hardcoded to 1h, and
+    this docstring said 15m "cannot drift via .env". That stopped being
+    true: Settings.LIVE_LANE_TIMEFRAME now drives the keepalive fleet,
+    the futures_poll fleet and the BTC singleton (app.ws.lane), so an
+    operator env flip makes every card a 15m card.
 
-    The guard exists so that such a change FAILS LOUDLY here rather than
-    silently widening the band's reach to a lane whose ATR is roughly
-    half what the band was measured on. That substitution is exactly the
+    The band stays off for them. It was measured on 1h, and 15m's ATR is
+    roughly half what it was measured on, so this assertion is what keeps
+    the flip from silently widening the band's reach to a lane it was
+    never calibrated for. That substitution is exactly the
     pooled-rate error one layer over, and it would ship a wrong number
     rather than no number.
 
