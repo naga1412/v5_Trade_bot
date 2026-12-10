@@ -301,3 +301,88 @@ T+60h has this as a candidate cause. Any later container start resets the
 clock.
 
 No trigger changes.
+
+---
+
+# Amendment C, 2026-12-10: before the flip
+
+Adds two reads the triggers above did not cover. No 15m dispatch data
+exists yet. **Nothing here changes trigger 1, 2 or 3.**
+
+## C1. Sustained C3 staleness: whose fault decides the response
+
+Trigger 2 item 5 already covers a C3 **critical**. That needs every pair
+stale on two consecutive ticks. Below that, C3 only warns, and a warning
+pages nobody: 57 stale pairs of 58 is a warning. This read covers the gap.
+
+`lane-readback` section [9] counts, from the `predictions` rows, how many
+due bars each pair has missed, and sets that beside C3's own count.
+
+| reading | rows | C3 | response |
+|---|---|---|---|
+| `FLEET` | more than 10% of pairs are 3+ bars behind | any non-zero, or silent | **RECOMMEND REVERT.** The lane cannot keep up, or has stopped |
+| `DETECTOR_BLIND` | any pair is 3+ bars behind | says 0 | **RECOMMEND IMMEDIATE REVERT.** The watchdog is not watching, which is the same response as C3 silence |
+| `SYMBOLS` | 10% of pairs or fewer are 3+ bars behind | any non-zero, or silent | not a revert: those symbols |
+| `UNCONFIRMED` | every pair on time | flags pairs | not a revert: it cleared since C3's tick, or the **detector** is wrong. Re-read |
+| `BRIEF` | behind by 1 or 2 bars | any | re-read |
+
+- **3 bars and 10% are my choices, not measured.** 3 bars is 45 minutes at
+  15m. 10% of 58 pairs is 6 pairs.
+- **Pairs still joining are excluded.** They use C3's own joining grace and
+  are counted separately in the output.
+- **It is first readable about 62 minutes after the flip**, when 3 bars
+  have come due. The T+30 min read will say `TOO_EARLY`. C3 itself
+  evaluates from T+20 min, so T+30 min is not blind.
+- **Do not count C3 warnings to judge "sustained".** An unchanged stale set
+  is re-warned at most once every 6 hours.
+
+Section [9] also prints the last decision row per close against a 1h
+baseline of 108 s worst and 83.7 s p99. That baseline is 12,185 rows over
+335 closes in 14 days, with 22 catch-up rows excluded.
+
+## C2. The low side
+
+Every trigger above watches the high side. This one watches for too few
+cards. **It is qualitative on purpose: no card count is named, because
+none would be honest.**
+
+Section [10] reads hours 12-24 after the flip. It counts the distinct
+(symbol, direction) that cleared the score bar, and sets it beside the same
+count on 1h, in the same clock hours, on each of the 7 days before.
+
+| reading | meaning |
+|---|---|
+| `BAR` | fewer cleared than the 1h median: **possible scale mismatch. Not regime** |
+| `REGIME` / `OTHER_GATE` | as many cleared as on 1h, then a gate stopped them all |
+| `NO_DECISIONS` | the lane is not deciding anything |
+
+**Why regime cannot hide a tight bar here.** The regime gate has read
+`bear` since 2026-11-25T04:00Z. It blocked 479 of the 499 LONGs that
+cleared the bar from then to 2026-12-10T16Z, on a BTC daily signal that is
+the same on either timeframe. So a quiet day can come from regime. The
+decision log records the score verdict even when the regime gate blocks,
+so the two are read apart. `BAR` is asked **first**: if the bar lets two
+signals through and the regime gate stops both, the reading is `BAR`.
+
+## C3. The dedup mirror, and the ceiling
+
+The mirror after a revert is already A2. The ceiling follows from the same
+key: (symbol, direction) with a 12h cooldown is at most 2 sends a day per
+direction, so 58 pairs allow **232 cards a day**. It is not a brake at any
+bar under discussion.
+
+## C4. What the replay says the volume will be
+
+`2026-12-10-15m-bar-by-bar-replay-result.md`. At 0.44, 15m is expected to
+send about **1.3 times** what 1h sends now at 0.36: roughly 31-42 cards a
+day. That is the high side, not the low side. On that estimate **trigger 1
+would fire at 38-58% of flip times, with nothing wrong.** Trigger 1 is not
+changed here. Whether it or the start bar should change is the operator's
+decision before the flip.
+
+## C5. Dating the flip
+
+A `futures_poll` child writes its last **closed** bar the moment it starts.
+After the flip that can be a bar from before it, on those pairs only. Dating
+the flip there would make BTC read one bar short. The probe now dates the
+flip at the first bar that closed after the container started.

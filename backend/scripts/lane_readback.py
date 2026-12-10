@@ -94,6 +94,14 @@ WRITE_SLACK_SECONDS = 120
 # row_hash -- so two writers on one pair write two rows per bar, and a
 # duplicate count CAN go red. Baseline, measured 2026-12-06:
 BASELINE_DUP_GROUPS = "0 of 173,308 (symbol, 1h, ts) groups over 120 days"
+# Amendment C. A pair this many due bars behind is SUSTAINED (45 min at
+# 15m); fewer is a blip that the next close usually clears.
+SUSTAINED_BARS = 3
+# More than this share of the fleet behind is the LANE, not some symbols.
+BROAD_SHARE = 0.10
+# Last decision row per close, 1h, 14 days to 2026-12-10: 12,185 rows over
+# 335 closes, 22 rows excluded (a joining futures_poll child's catch-up bar).
+BASELINE_CLOSE_WORST_S, BASELINE_CLOSE_P99_S = 108.0, 83.7
 SITES = ("ws_keepalive", "futures_poll")
 # "ws_keepalive: starting ETH/USDT/15m (established_top20)" and
 # "futures_poll: starting 1000PEPE/USDT/15m" -- one per child spawned.
@@ -266,6 +274,90 @@ def bars_due(start: datetime, now: datetime, bar_s: int,
     first = -(-int(start.timestamp()) // bar_s) * bar_s
     last = (int(now.timestamp()) - bar_s - write_slack_s) // bar_s * bar_s
     return 0 if last < first else (last - first) // bar_s + 1
+
+
+def flip_bar(bar_opens: Iterable[datetime], started_at: datetime | None,
+             bar_s: int = LANE_SECONDS) -> datetime:
+    """The bar-open that dates the flip, given the latest run's bar-opens.
+
+    Normally the run's first. But a futures_poll child writes its last
+    CLOSED bar the moment it starts, so right after a flip the run's first
+    bar can have closed before the container started. No other pair has that
+    bar, so dating the flip there makes BTC read one bar short. Only a bar
+    that had JUST closed at the start is a catch-up; after any later restart
+    the run's first bar is far older and still dates the flip.
+    """
+    opens = sorted(set(bar_opens))
+    first = opens[0]
+    if started_at is None or not 0 <= (started_at - first).total_seconds() - bar_s < bar_s:
+        return first
+    after = [t for t in opens if t + timedelta(seconds=bar_s) > started_at]
+    return after[0] if after else first
+
+
+def bars_behind(newest_open: datetime | None, now: datetime, bar_s: int,
+                write_slack_s: int = WRITE_SLACK_SECONDS) -> int | None:
+    """Due bars this pair has not written. None: it has never written one."""
+    if newest_open is None:
+        return None
+    last_due = (int(now.timestamp()) - bar_s - write_slack_s) // bar_s * bar_s
+    return max(0, (last_due - int(newest_open.timestamp())) // bar_s)
+
+
+def staleness_verdict(c3_flagged: int | None, behind: dict[str, int | None],
+                      joining: set[str], bars_since_start: int) -> tuple[str, list[str]]:
+    """Whose fault is a stale pair? Returns (class, the pairs it names).
+
+    The two causes of a C3 warning have OPPOSITE responses, so the rows
+    themselves are read beside C3 rather than trusting either alone.
+
+      TOO_EARLY       fewer than SUSTAINED_BARS have come due
+      FRESH           rows on time, C3 says nothing
+      BRIEF           behind, but not for SUSTAINED_BARS -> re-read
+      UNCONFIRMED     C3 flags pairs whose rows are all on time -> it cleared
+                      since C3's tick, or the DETECTOR is wrong. Not a revert
+      SYMBOLS         sustained, on few pairs -> those symbols, not the lane
+      FLEET           sustained, on more than BROAD_SHARE -> the LANE cannot
+                      keep up (or stopped). Recommend revert
+      DETECTOR_BLIND  sustained, and C3 says 0 -> the watchdog is not
+                      watching. Same response as C3 silence
+
+    `c3_flagged` is C3's own stale + never-reported count; None means C3 did
+    not evaluate, which is NOT the same as C3 saying 0.
+    """
+    if bars_since_start < SUSTAINED_BARS:
+        return "TOO_EARLY", []
+    watched = {p: b for p, b in behind.items() if p not in joining}
+    late = sorted(p for p, b in watched.items() if b is None or b >= SUSTAINED_BARS)
+    if late:
+        if c3_flagged == 0:
+            return "DETECTOR_BLIND", late
+        return ("FLEET" if len(late) > BROAD_SHARE * len(watched) else "SYMBOLS"), late
+    brief = sorted(p for p, b in watched.items() if b)
+    if brief:
+        return "BRIEF", brief
+    return ("UNCONFIRMED" if c3_flagged else "FRESH"), []
+
+
+def low_side_reading(*, decisions: int, cleared: int, baseline: float,
+                     regime: int, sent: int) -> str:
+    """Why hours 12-24 are quiet: the bar, a gate, or neither.
+
+    `cleared` counts distinct (symbol, direction) whose score verdict is
+    "pass"; `baseline` is the same count on 1h in the same clock hours. The
+    log records the score verdict even when another gate blocks first.
+
+    BAR is asked FIRST, whatever the gates then did. A bar that lets two
+    signals through, both stopped by the regime gate, is still a tight bar,
+    and calling it REGIME would be the camouflage this exists to remove.
+    """
+    if not decisions:
+        return "NO_DECISIONS"
+    if cleared < baseline:
+        return "BAR"
+    if sent:
+        return "CARDS"
+    return "REGIME" if regime * 2 > cleared else "OTHER_GATE"
 
 
 def parse_docker_time(raw: str | None) -> datetime | None:
@@ -444,7 +536,8 @@ async def main() -> int:
         print(f"    {LANE} runs, 30d: {len(runs)} "
               f"{[(a.isoformat(timespec='minutes'), b.isoformat(timespec='minutes')) for a, b in runs[-3:]]}")
         print(f"    LANE STATE = {state}   (target lane for every read below: {target})")
-        flip_at = run_start if state == "FLIPPED" else None
+        flip_at = (flip_bar([t for t in opens if t >= run_start], started_at)
+                   if state == "FLIPPED" and run_start is not None else None)
         revert_at: datetime | None = None
         if state == "REVERTED" and run_end is not None:
             last_close = run_end + timedelta(seconds=LANE_SECONDS)
@@ -589,6 +682,71 @@ async def main() -> int:
                 "AND outcome = 'sent_telegram' AND created_at >= :f - interval '12 hours' "
                 "AND created_at < :f"
             ), {"o": BASE_LANE, "f": flip_at})).scalar_one()
+        newest = {r[0]: r[1] for r in (await s.execute(sa.text(
+            "SELECT symbol, max(ts) FROM predictions WHERE timeframe = :tf "
+            "AND ts > now() - interval '3 days' GROUP BY symbol"
+        ), {"tf": target})).all()}
+        snap = (await s.execute(sa.text(
+            "SELECT DISTINCT snapshot_at FROM live_fleet_universe ORDER BY snapshot_at DESC LIMIT 2"
+        ))).all()
+        # C3's own joining grace: its staleness allowance + supervisor pickup.
+        join_grace_s = detectors._c3_stale_after_seconds(bar_s) + detectors._c3_fleet_pickup_seconds()
+        joining: set[str] = set()
+        if len(snap) == 2 and (now - snap[0][0]).total_seconds() < join_grace_s:
+            prev = {to_pair(r[0]) for r in (await s.execute(sa.text(
+                "SELECT DISTINCT symbol FROM live_fleet_universe WHERE snapshot_at = :t"
+            ), {"t": snap[1][0]})).all()}
+            joining = (fleet_pairs - prev) - {SINGLETON}
+        behind = {p: bars_behind(newest.get(p), now, bar_s)
+                  for p in fleet_pairs | {SINGLETON}}
+        closes_late = (await s.execute(sa.text(
+            "SELECT ts, max(late) FILTER (WHERE had_prev) AS last_s, "
+            "count(*) FILTER (WHERE NOT had_prev) AS catch_up "
+            "FROM (SELECT d.ts, extract(epoch FROM d.created_at - d.ts) - :bar AS late, "
+            "      EXISTS (SELECT 1 FROM predictions p WHERE p.symbol = d.symbol "
+            "              AND p.timeframe = d.timeframe "
+            "              AND p.ts = d.ts - make_interval(secs => :bar)) AS had_prev "
+            "      FROM dispatch_decisions d WHERE d.timeframe = :tf "
+            "      AND d.ts >= now() - interval '26 hours') x GROUP BY ts ORDER BY ts DESC LIMIT 24"
+        ), {"tf": target, "bar": bar_s})).all()
+        # Hours 12-24 after a flip; before one, the last 12h on the running
+        # lane. Set beside 1h in the SAME clock hours on each of the 7 days
+        # before that: 12h windows ending 12h before this one starts.
+        low_from = (flip_at or now - timedelta(hours=24)) + timedelta(hours=CARRYOVER_HOURS)
+        low_to = low_from + timedelta(hours=12)
+        ok_rb = {"ok": '[{"gate": "min_score", "verdict": "pass"}]',
+                 "rb": '[{"gate": "regime", "verdict": "block"}]'}
+        low = (await s.execute(sa.text(
+            "SELECT count(*) AS decisions, "
+            "count(DISTINCT (symbol, direction)) "
+            "  FILTER (WHERE gate_verdicts @> CAST(:ok AS jsonb)) AS cleared, "
+            "count(DISTINCT (symbol, direction)) "
+            "  FILTER (WHERE gate_verdicts @> CAST(:ok AS jsonb) "
+            "  AND gate_verdicts @> CAST(:rb AS jsonb)) AS regime, "
+            "count(*) FILTER (WHERE outcome = 'sent_telegram') AS sent "
+            "FROM dispatch_decisions WHERE timeframe = :tf "
+            "AND created_at >= :a AND created_at < :b"
+        ), {"tf": target, "a": low_from, "b": low_to, **ok_rb})).one()
+        base_end = low_from - timedelta(hours=12)
+        by_day = {int(r.day): int(r.cleared) for r in (await s.execute(sa.text(
+            "SELECT floor(extract(epoch FROM CAST(:e AS timestamptz) - created_at) / 86400) AS day, "
+            "count(DISTINCT (symbol, direction)) AS cleared "
+            "FROM dispatch_decisions WHERE timeframe = :o "
+            "AND gate_verdicts @> CAST(:ok AS jsonb) "
+            "AND created_at > CAST(:e AS timestamptz) - interval '7 days' "
+            "AND created_at <= CAST(:e AS timestamptz) "
+            "AND mod(CAST(extract(epoch FROM CAST(:e AS timestamptz) - created_at) AS numeric), 86400) < 43200 "
+            "GROUP BY 1"
+        ), {"o": BASE_LANE, "e": base_end, "ok": ok_rb["ok"]})).all()}
+        # A day with none has no row; it is a zero, not a missing day.
+        low_base = sorted(by_day.get(d, 0) for d in range(7))
+        raw_bar = float(st.MIN_ENTRY_SCORE_LONG or 0)
+        raw = (await s.execute(sa.text(
+            "SELECT count(*) AS bars, "
+            "count(*) FILTER (WHERE abs((layer_scores->>'static_score')::float8) >= :m) AS before, "
+            "count(*) FILTER (WHERE abs(final_score) >= :m) AS after "
+            "FROM predictions WHERE timeframe = :tf AND ts >= :a AND ts < :b"
+        ), {"tf": target, "a": low_from, "b": low_to, "m": raw_bar})).one()
         rv: dict[str, object] = {}
         if revert_at is not None:
             rv["rows_1h"] = tuple((await s.execute(sa.text(
@@ -715,6 +873,63 @@ async def main() -> int:
               f"due by {(started_at + timedelta(seconds=FIRST_BAR_DUE_SECONDS)).isoformat(timespec='seconds')}")
     elif state == "MIXED":
         verdicts.append(f"TRIGGER 3: the running reads disagree {reads} -> read the running object")
+
+    # [9] stale pairs: whose fault -------------------------------------------
+    since_start = bars_due(started_at or low_from, now, bar_s)
+    c3_flagged = None
+    if c3v is not None and not c3v.get("suppressed") and c3v.get("pairs_evaluated") is not None:
+        c3_flagged = int(c3v.get("stale") or 0) + int(c3v.get("never_reported") or 0)
+    cls, named = staleness_verdict(c3_flagged, behind, joining, since_start)
+    spread: dict[str, int] = {}
+    for pair, b in behind.items():
+        k = ("joining" if pair in joining else "never" if b is None
+             else f"{b} behind" if b < SUSTAINED_BARS else f"{SUSTAINED_BARS}+ behind")
+        spread[k] = spread.get(k, 0) + 1
+    print()
+    print(f"[9] STALE PAIRS, read from the ROWS and set beside C3: {cls}"
+          f"{'' if not named else ' ' + str(named[:12])}")
+    print(f"    {len(behind)} pairs on {target}: {dict(sorted(spread.items()))}; C3 flags "
+          f"{'n/a (did not evaluate)' if c3_flagged is None else c3_flagged}; "
+          f"{since_start} bars due since the container started; joining grace {join_grace_s}s")
+    done = [float(r.last_s) for r in closes_late if r.last_s is not None]
+    print(f"    last decision row per close, newest {len(done)} closes: worst "
+          f"{f'{max(done):.0f}s' if done else 'n/a'} of a {bar_s}s bar (1h baseline worst "
+          f"{BASELINE_CLOSE_WORST_S:.0f}s, p99 {BASELINE_CLOSE_P99_S:.0f}s); excluded "
+          f"{sum(r.catch_up for r in closes_late)} rows whose pair had no previous bar "
+          "(a child just started: its first row is a catch-up)")
+    # [10] the low side ------------------------------------------------------
+    low_cls = ("NOT READABLE until 12h after the flip" if now < low_from else
+               low_side_reading(decisions=low.decisions, cleared=low.cleared,
+                                baseline=low_base[3], regime=low.regime, sent=low.sent))
+    print()
+    print(f"[10] LOW SIDE, {target} "
+          f"{'hours 12-24 after the flip' if flip_at else 'last 12h, pre-flip'}: {low_cls}")
+    print(f"    (symbol, direction) that cleared the score bar: {low.cleared} of {low.decisions} decisions "
+          f"-> regime gate blocked {low.regime} of them -> {low.sent} cards sent")
+    print(f"    1h in the same clock hours, the 7 days before: median {low_base[3]} cleared "
+          f"(each day: {low_base})")
+    print(f"    bars {raw.bars}: score at or above {raw_bar} BEFORE traps {raw.before}, after {raw.after}")
+    print("    BAR = fewer cleared than 1h did: possible scale mismatch, whatever the gates then did. "
+          "REGIME / OTHER_GATE = cleared as 1h does, then stopped.")
+    if state == "FLIPPED" and flip_at is not None:
+        if cls == "FLEET":
+            verdicts.append(f"TRIGGER 2 FIRED: {len(named)} of {len(behind)} pairs are "
+                            f"{SUSTAINED_BARS}+ bars behind -> the FLEET cannot keep up -> RECOMMEND REVERT")
+        elif cls == "DETECTOR_BLIND":
+            verdicts.append(f"TRIGGER 2 FIRED: {named} are {SUSTAINED_BARS}+ bars behind and C3 flags 0 "
+                            "-> the watchdog is not watching -> RECOMMEND IMMEDIATE REVERT")
+        elif cls == "SYMBOLS":
+            verdicts.append(f"NOTE, not a revert: {named} are {SUSTAINED_BARS}+ bars behind; the rest of "
+                            "the fleet is on time -> those symbols, not the lane")
+        elif cls == "UNCONFIRMED":
+            verdicts.append(f"NOTE, not a revert: C3 flags {c3_flagged} pairs but every row is on time -> "
+                            "re-read after C3's next tick; if it repeats, the DETECTOR is wrong")
+        if now >= low_to and low_cls in ("BAR", "NO_DECISIONS"):
+            verdicts.append(f"LOW SIDE: {low.sent} cards in hours 12-24; {low.cleared} (symbol, direction) "
+                            f"cleared the bar against 1h's {low_base[3]} -> POSSIBLE SCALE MISMATCH, not regime")
+        elif now >= low_to and low_cls in ("REGIME", "OTHER_GATE"):
+            verdicts.append(f"LOW SIDE: 0 cards in hours 12-24, but {low.cleared} (symbol, direction) cleared "
+                            f"the bar ({low_cls}) -> a gate stopped them, not the bar")
 
     # Every site that reported, except the two DECLARED/CREATED env reads
     # ([0] compares those against each other). A site that has not

@@ -46,6 +46,9 @@ GATES REPLAYED, with the values the running object actually applied
     (MTF_MIN_AGREEMENT_1H = 3; NULL passes -- fail-open, by contract)
   * mtf higher-tf veto: block LONG when 1d < 0 and 1w < 0, SHORT when
     both > 0 (MTF_HIGHER_TF_VETO on, 212 blocks observed in 30d)
+  * regime (POST-HOC, calibration B only): read from production's own logged
+    verdicts. Absent until 2026-12-10, when it was found that the gate had
+    blocked nearly every LONG since 2026-11-25 and B had not modelled it
   * dedup: 12h per (symbol, direction) on SIMULATED sends, in time order
     (TELEGRAM_DEDUP_COOLDOWN_HOURS = 12.0). HELD AT 12h DELIBERATELY:
     it is mismatched at 15m (median hold 2.07h, so 12h is ~5.8 holding
@@ -359,6 +362,15 @@ async def main() -> int:
             "SELECT count(*) FROM dispatch_decisions "
             "WHERE timeframe = '1h' AND created_at > now() - interval '30 days'"
         ))).scalar_one()
+        # THE REGIME GATE (added 2026-12-10). B never modelled it, and the
+        # mismatch checklist above never named it. It turned bear on
+        # 2026-11-25 and has blocked nearly every LONG since. Production
+        # logs the verdict per (symbol, bar), so it is READ, not modelled.
+        decided = (await s.execute(sa.text(
+            "SELECT symbol, ts, gate_verdicts @> CAST(:rb AS jsonb) AS regime_block "
+            "FROM dispatch_decisions WHERE timeframe = '1h' "
+            "AND ts > now() - interval '30 days'"
+        ), {"rb": '[{"gate": "regime", "verdict": "block"}]'})).all()
     pexcl = {"null_score": 0, "neutral": 0, "bad_json": 0}
     pure_rows: list[dict] = []
     l2_rows: list[dict] = []
@@ -412,6 +424,26 @@ async def main() -> int:
     print(f"  PRE-REGISTERED (+/-{PERBAR_TOLERANCE:.0%} on SENT and on reach): "
           f"sim/obs SENT {r_sent:.3f}, reach {r_reach:.3f} -> "
           f"{'REPRODUCES the 1h lane' if ok else 'DOES NOT REPRODUCE the 1h lane'}")
+    # The same replay with the regime gate applied, then also without the bars
+    # that never became a decision (the silent returns ahead of the gates).
+    # POST-HOC: found after B failed. Same tolerance, not re-chosen.
+    def _utc(t: dt.datetime) -> dt.datetime:
+        return t if t.tzinfo is not None else t.replace(tzinfo=dt.timezone.utc)
+
+    blocked = {(r.symbol, _utc(r.ts)) for r in decided if r.regime_block}
+    known_keys = {(r.symbol, _utc(r.ts)) for r in decided}
+    for label, keep in (
+        ("+ regime gate", lambda k: k not in blocked),
+        ("+ regime gate, decided bars only", lambda k: k in known_keys and k not in blocked),
+    ):
+        kept = [r for r in l2_rows if keep((r["symbol"], r["opened_at"]))]
+        pr = simulate(kept, cal_bar)
+        rs = pr["sent"] / o["sent"] if o["sent"] else float("nan")
+        rr = pr["reaching_dedup"] / o["reaching_dedup"] if o["reaching_dedup"] else float("nan")
+        good = abs(rs - 1.0) <= PERBAR_TOLERANCE and abs(rr - 1.0) <= PERBAR_TOLERANCE
+        print(f"  POST-HOC B {label}: SENT {pr['sent'] / 30:.2f}/d, sim/obs SENT {rs:.3f}, "
+              f"reach {rr:.3f} -> {'inside' if good else 'OUTSIDE'} +/-{PERBAR_TOLERANCE:.0%}")
+    print(f"  regime gate: {len(blocked)} of {len(known_keys)} logged decisions blocked by it")
     print()
     print("  THRESHOLD SHAPE -- sent/day at each T, and as a fraction of T=0.36:")
     shapes = {
