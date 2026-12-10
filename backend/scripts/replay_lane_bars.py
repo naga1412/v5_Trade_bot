@@ -47,11 +47,16 @@ Row = tuple[str, str, int, float, float, str, str, float]
 
 
 def klines(sym: str, tf: str, start: int, end: int) -> list[list[float]]:
+    from app.data.bar_fetch import resolve_klines_url
+
+    # Every symbol listed above has a spot pair. One that does not must not
+    # come back as "no bars": that reads as "no signals", so it raises.
+    base = resolve_klines_url("established_top20")
     out: list[list[float]] = []
     t = (start - WARMUP_BARS * SECONDS[tf]) * 1000
     while t <= end * 1000:
-        url = ("https://data-api.binance.vision/api/v3/klines?symbol="
-               f"{sym}USDT&interval={tf}&startTime={t}&endTime={end * 1000}&limit=1000")
+        url = (f"{base}?symbol={sym}USDT&interval={tf}&startTime={t}"
+               f"&endTime={end * 1000}&limit=1000")
         with urllib.request.urlopen(url, timeout=30) as r:
             rows = json.loads(r.read())
         if not rows:
@@ -60,6 +65,9 @@ def klines(sym: str, tf: str, start: int, end: int) -> list[list[float]]:
         t = rows[-1][0] + SECONDS[tf] * 1000
         if len(rows) < 1000:
             break
+    need = (end - start) // SECONDS[tf]
+    if sum(start <= r[0] // 1000 < end for r in out) < need:
+        raise RuntimeError(f"{sym}/{tf}: fewer than the {need} bars asked for")
     return out
 
 
