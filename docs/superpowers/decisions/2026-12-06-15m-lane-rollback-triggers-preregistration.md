@@ -274,3 +274,30 @@ before the flip).
   symbol. It expires with the new-symbol grace. An excused pair is not
   counted in the universe-stall ratio, so it cannot hide a real stall.
 - **Net effect:** after this, a C3 warning means a real drop.
+
+---
+
+# Amendment B, 2026-12-10: before the flip
+
+Corrects one bullet of A1. No 15m dispatch data exists yet.
+
+## B1. "Same scale" in A1 was too strong
+
+A1 says 0.44 and 0.36 are on the same score scale. That holds **within
+15m**, which is where step 1 measured the bands. It does **not** hold from
+1h to 15m: the formula is the same, but a given bar is harder to clear at
+15m. Evidence is in the correction at the top of
+`2026-11-14-15m-what-realized-vol-absence-does.md`.
+
+Consequence for the reads: fewer cards at 15m than the 1h curve implies is
+**expected**. It is not a fault in the flip, and it is not evidence that
+0.44 is right.
+
+## B2. A trap that switches on after the T+24h read
+
+`thin_orderbook` cannot fire until about 60 hours after the container
+starts, and the flip is a container start. A small drop in volume after
+T+60h has this as a candidate cause. Any later container start resets the
+clock.
+
+No trigger changes.
