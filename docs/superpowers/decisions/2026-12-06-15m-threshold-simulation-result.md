@@ -1,5 +1,34 @@
 # Step 3: the 15m threshold simulation. Neither calibration passed.
 
+# Correction, 2026-12-10, before the flip
+
+The original text below is unedited. Three things in it are superseded.
+
+**1. The simulator never modelled the regime gate.** The document blames
+calibration B's overshoot on silent returns ahead of the dispatcher. That
+is about a third of it. The regime gate turned `bear` on 2026-11-25 and has
+blocked nearly every LONG since, and the mismatch checklist never named it.
+
+| calibration B, 30 days to 2026-12-10T19:56Z | sent, sim / observed | reach, sim / observed | within 10% |
+|---|---|---|---|
+| as written | 1.236 | 1.190 | no |
+| with the regime gate, read from production's log | 1.106 | 1.073 | no |
+| and only the bars that became a decision | **1.022** | **1.001** | yes |
+
+This is post hoc: the 10% was set before, but the two corrections were
+found after B failed. It says the gates are now fully accounted for at 1h.
+It is not a prediction of 15m.
+
+**2. "None can be built from the data we have" is wrong.** Public klines
+replayed bar by bar give a 15m figure that passes its calibration:
+`2026-12-10-15m-bar-by-bar-replay-result.md`.
+
+**3. "0.44 keeps 53% of 0.36's volume" is a 1h figure and was read across
+to 15m.** It does not carry. At 15m there are four times the bars, and 0.44
+is expected to send **more** than 1h does now at 0.36, not half.
+
+---
+
 **As-of 2026-12-06T09:24Z.** Probe `simulate-15m-dispatch`, run
 `47632922535`, script `backend/scripts/simulate_15m_dispatch.py` at
 `1743897`. The first run (`47631840448`, at `fcc6f6f`) had calibration A

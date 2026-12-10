@@ -19,6 +19,13 @@ Its answer about `realized_vol_20d` itself still stands: no effect on
 | Abstention | **identical** | Layers 1-6 vote on both lanes. L7, L8 and L9 abstain on both. |
 | Input values | **different, in three places** | below |
 
+> **Update, later on 2026-12-10.** The replay caveat under item 1, "no
+> volume figure may be taken from this replay", was about that sampled run.
+> The excess above 0.36 came from which bars it sampled: on the same 3,445
+> 1h bars, replay and production had 115 and 107 at or above 0.36. A run
+> over every bar passed its calibration and does give volume:
+> `2026-12-10-15m-bar-by-bar-replay-result.md`.
+
 ## The three inputs that differ, largest first
 
 **1. The `price_extreme` trap. It is the one that matters.** It multiplies
