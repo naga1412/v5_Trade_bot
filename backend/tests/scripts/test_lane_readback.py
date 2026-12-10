@@ -322,21 +322,38 @@ def test_a_pair_that_never_wrote_is_late_once_three_bars_have_come_due() -> None
 
 
 def test_the_low_side_separates_a_tight_bar_from_a_closed_gate() -> None:
-    """Zero cards, three different causes, three different answers.
+    """A quiet stretch, four different causes, four different answers.
 
     The log records the score verdict even when another gate blocks first,
-    so 'nothing cleared the bar' and 'plenty cleared it and the regime gate
-    stopped them' are different facts about the same zero.
+    so 'fewer cleared the bar than on 1h' and 'as many cleared it and the
+    regime gate stopped them' are different facts about the same zero.
     """
-    # 900 decisions, none cleared the bar.
-    assert low_side_reading(decisions=900, cleared=0, regime=0, sent=0) == "SCALE"
+    def read(**kw: int) -> str:
+        return low_side_reading(**{"decisions": 900, "cleared": 40, "baseline": 20,
+                                   "regime": 0, "sent": 0, **kw})
+
+    assert read(cleared=0) == "BAR"
+    assert read(cleared=19) == "BAR"
+    # Level with 1h is not fewer than 1h.
+    assert read(cleared=20, regime=20) == "REGIME"
     # 40 cleared, the regime gate stopped 38 of them.
-    assert low_side_reading(decisions=900, cleared=40, regime=38, sent=0) == "REGIME"
+    assert read(regime=38) == "REGIME"
     # 40 cleared, regime stopped few, still nothing sent: another gate.
-    assert low_side_reading(decisions=900, cleared=40, regime=5, sent=0) == "OTHER_GATE"
+    assert read(regime=5) == "OTHER_GATE"
     # Exactly half is not "most": it stays unexplained by regime.
-    assert low_side_reading(decisions=900, cleared=40, regime=20, sent=0) == "OTHER_GATE"
-    assert low_side_reading(decisions=900, cleared=40, regime=21, sent=0) == "REGIME"
+    assert read(regime=20) == "OTHER_GATE"
+    assert read(regime=21) == "REGIME"
     # No decisions at all is the lane not running, not a bar.
-    assert low_side_reading(decisions=0, cleared=0, regime=0, sent=0) == "NO_DECISIONS"
-    assert low_side_reading(decisions=900, cleared=40, regime=0, sent=1) == "CARDS"
+    assert read(decisions=0, cleared=0) == "NO_DECISIONS"
+    assert read(sent=1) == "CARDS"
+
+
+def test_a_closed_gate_cannot_CAMOUFLAGE_a_bar_that_is_too_tight() -> None:
+    """The regime gate has been bear since 2026-11-25 and blocks most LONGs.
+
+    Two signals clear a bar that let 20 through on 1h, and the regime gate
+    stops both. "Regime" explains all of the zero and is the wrong answer.
+    A card or two getting out does not change it either.
+    """
+    assert low_side_reading(decisions=2700, cleared=2, baseline=20, regime=2, sent=0) == "BAR"
+    assert low_side_reading(decisions=2700, cleared=2, baseline=20, regime=0, sent=2) == "BAR"

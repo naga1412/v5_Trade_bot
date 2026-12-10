@@ -339,19 +339,24 @@ def staleness_verdict(c3_flagged: int | None, behind: dict[str, int | None],
     return ("UNCONFIRMED" if c3_flagged else "FRESH"), []
 
 
-def low_side_reading(*, decisions: int, cleared: int, regime: int, sent: int) -> str:
-    """Why hours 12-24 are near zero: the bar, a gate, or neither.
+def low_side_reading(*, decisions: int, cleared: int, baseline: float,
+                     regime: int, sent: int) -> str:
+    """Why hours 12-24 are quiet: the bar, a gate, or neither.
 
-    `cleared` counts decisions whose score verdict is "pass". The log
-    records it even when another gate blocks first, which is what tells a
-    bar that is too tight (SCALE) from a closed gate (REGIME).
+    `cleared` counts distinct (symbol, direction) whose score verdict is
+    "pass"; `baseline` is the same count on 1h in the same clock hours. The
+    log records the score verdict even when another gate blocks first.
+
+    BAR is asked FIRST, whatever the gates then did. A bar that lets two
+    signals through, both stopped by the regime gate, is still a tight bar,
+    and calling it REGIME would be the camouflage this exists to remove.
     """
-    if sent:
-        return "CARDS"
     if not decisions:
         return "NO_DECISIONS"
-    if not cleared:
-        return "SCALE"
+    if cleared < baseline:
+        return "BAR"
+    if sent:
+        return "CARDS"
     return "REGIME" if regime * 2 > cleared else "OTHER_GATE"
 
 
@@ -704,23 +709,37 @@ async def main() -> int:
             "      FROM dispatch_decisions d WHERE d.timeframe = :tf "
             "      AND d.ts >= now() - interval '26 hours') x GROUP BY ts ORDER BY ts DESC LIMIT 24"
         ), {"tf": target, "bar": bar_s})).all()
-        # Hours 12-24 after a flip. Before one, the last 24h on the running
-        # lane, as the baseline those hours are read against.
-        low_from = flip_at + timedelta(hours=CARRYOVER_HOURS) if flip_at else now - timedelta(hours=24)
-        low_to = flip_at + timedelta(hours=24) if flip_at else now
+        # Hours 12-24 after a flip; before one, the last 12h on the running
+        # lane. Set beside 1h in the SAME clock hours on each of the 7 days
+        # before that: 12h windows ending 12h before this one starts.
+        low_from = (flip_at or now - timedelta(hours=24)) + timedelta(hours=CARRYOVER_HOURS)
+        low_to = low_from + timedelta(hours=12)
+        ok_rb = {"ok": '[{"gate": "min_score", "verdict": "pass"}]',
+                 "rb": '[{"gate": "regime", "verdict": "block"}]'}
         low = (await s.execute(sa.text(
             "SELECT count(*) AS decisions, "
-            "count(*) FILTER (WHERE gate_verdicts @> CAST(:ok AS jsonb)) AS cleared, "
-            "count(*) FILTER (WHERE gate_verdicts @> CAST(:ok AS jsonb) "
+            "count(DISTINCT (symbol, direction)) "
+            "  FILTER (WHERE gate_verdicts @> CAST(:ok AS jsonb)) AS cleared, "
+            "count(DISTINCT (symbol, direction)) "
+            "  FILTER (WHERE gate_verdicts @> CAST(:ok AS jsonb) "
             "  AND gate_verdicts @> CAST(:rb AS jsonb)) AS regime, "
-            "count(*) FILTER (WHERE outcome LIKE 'blocked_mtf%') AS mtf, "
-            "count(*) FILTER (WHERE outcome = 'suppressed_telegram_dedup') AS dedup, "
             "count(*) FILTER (WHERE outcome = 'sent_telegram') AS sent "
             "FROM dispatch_decisions WHERE timeframe = :tf "
             "AND created_at >= :a AND created_at < :b"
-        ), {"tf": target, "a": low_from, "b": low_to,
-            "ok": '[{"gate": "min_score", "verdict": "pass"}]',
-            "rb": '[{"gate": "regime", "verdict": "block"}]'})).one()
+        ), {"tf": target, "a": low_from, "b": low_to, **ok_rb})).one()
+        base_end = low_from - timedelta(hours=12)
+        by_day = {int(r.day): int(r.cleared) for r in (await s.execute(sa.text(
+            "SELECT floor(extract(epoch FROM CAST(:e AS timestamptz) - created_at) / 86400) AS day, "
+            "count(DISTINCT (symbol, direction)) AS cleared "
+            "FROM dispatch_decisions WHERE timeframe = :o "
+            "AND gate_verdicts @> CAST(:ok AS jsonb) "
+            "AND created_at > CAST(:e AS timestamptz) - interval '7 days' "
+            "AND created_at <= CAST(:e AS timestamptz) "
+            "AND mod(CAST(extract(epoch FROM CAST(:e AS timestamptz) - created_at) AS numeric), 86400) < 43200 "
+            "GROUP BY 1"
+        ), {"o": BASE_LANE, "e": base_end, "ok": ok_rb["ok"]})).all()}
+        # A day with none has no row; it is a zero, not a missing day.
+        low_base = sorted(by_day.get(d, 0) for d in range(7))
         raw_bar = float(st.MIN_ENTRY_SCORE_LONG or 0)
         raw = (await s.execute(sa.text(
             "SELECT count(*) AS bars, "
@@ -881,16 +900,17 @@ async def main() -> int:
     # [10] the low side ------------------------------------------------------
     low_cls = ("NOT READABLE until 12h after the flip" if now < low_from else
                low_side_reading(decisions=low.decisions, cleared=low.cleared,
-                                regime=low.regime, sent=low.sent))
+                                baseline=low_base[3], regime=low.regime, sent=low.sent))
     print()
     print(f"[10] LOW SIDE, {target} "
-          f"{'hours 12-24 after the flip' if flip_at else 'last 24h, the pre-flip baseline'}: {low_cls}")
-    print(f"    decisions {low.decisions} -> cleared the score bar {low.cleared} "
-          f"(of those, regime gate blocked {low.regime}) -> mtf blocked {low.mtf}, "
-          f"dedup suppressed {low.dedup}, SENT {low.sent}")
+          f"{'hours 12-24 after the flip' if flip_at else 'last 12h, pre-flip'}: {low_cls}")
+    print(f"    (symbol, direction) that cleared the score bar: {low.cleared} of {low.decisions} decisions "
+          f"-> regime gate blocked {low.regime} of them -> {low.sent} cards sent")
+    print(f"    1h in the same clock hours, the 7 days before: median {low_base[3]} cleared "
+          f"(each day: {low_base})")
     print(f"    bars {raw.bars}: score at or above {raw_bar} BEFORE traps {raw.before}, after {raw.after}")
-    print("    Read: cleared near zero -> the BAR (possible scale mismatch). "
-          "Cleared healthy, sent near zero -> a gate, not the bar.")
+    print("    BAR = fewer cleared than 1h did: possible scale mismatch, whatever the gates then did. "
+          "REGIME / OTHER_GATE = cleared as 1h does, then stopped.")
     if state == "FLIPPED" and flip_at is not None:
         if cls == "FLEET":
             verdicts.append(f"TRIGGER 2 FIRED: {len(named)} of {len(behind)} pairs are "
@@ -904,12 +924,12 @@ async def main() -> int:
         elif cls == "UNCONFIRMED":
             verdicts.append(f"NOTE, not a revert: C3 flags {c3_flagged} pairs but every row is on time -> "
                             "re-read after C3's next tick; if it repeats, the DETECTOR is wrong")
-        if now >= low_to and low_cls in ("SCALE", "NO_DECISIONS"):
-            verdicts.append(f"LOW SIDE: 0 cards in hours 12-24 ({low_cls}) -> POSSIBLE SCALE MISMATCH, "
-                            "not regime")
+        if now >= low_to and low_cls in ("BAR", "NO_DECISIONS"):
+            verdicts.append(f"LOW SIDE: {low.sent} cards in hours 12-24; {low.cleared} (symbol, direction) "
+                            f"cleared the bar against 1h's {low_base[3]} -> POSSIBLE SCALE MISMATCH, not regime")
         elif now >= low_to and low_cls in ("REGIME", "OTHER_GATE"):
-            verdicts.append(f"LOW SIDE: 0 cards in hours 12-24 but {low.cleared} scores cleared the bar "
-                            f"({low_cls}) -> a gate stopped them, not the bar")
+            verdicts.append(f"LOW SIDE: 0 cards in hours 12-24, but {low.cleared} (symbol, direction) cleared "
+                            f"the bar ({low_cls}) -> a gate stopped them, not the bar")
 
     # Every site that reported, except the two DECLARED/CREATED env reads
     # ([0] compares those against each other). A site that has not
