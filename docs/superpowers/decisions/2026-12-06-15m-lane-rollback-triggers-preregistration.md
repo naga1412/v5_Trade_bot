@@ -121,3 +121,156 @@ against 30 (at most 60) at 1h. No table records when a setup *became*
 true, so the probe cannot measure setup-to-card time directly. It checks
 the structure instead: the off-:00 share in trigger 3, plus the latency
 above, which bounds the pipeline's contribution.
+
+---
+
+# Amendment A, 2026-12-06: before the flip
+
+Written after #625 merged and **before the flip**, under the operator's
+instruction that the flip is held until steps 1 and 2 are reported. No 15m
+dispatch data exists yet. Nothing above is edited; where this amendment
+supersedes an item, it says so.
+
+## A1. Why the start bar is 0.44, recorded as the operator reasoned it
+
+- **"Change one variable" was never available.** Moving the lane from 1h to
+  15m already breaks the baseline. Holding the bar at 0.36 would not make
+  the flip a one-variable change.
+- **The risk is asymmetric.** Flooding a manual verifier is the real
+  failure, and it happens in real time. Sending too few cards is
+  recoverable.
+- **Starting high makes the second move clean.** The next change is then a
+  threshold move on a lane that is already running at 15m: one variable.
+- **0.44 is a volume brake on the evidence, not a quality filter.**
+  - Step 1 (`2026-11-14-15m-band-flatness-result.md`): the bands are FLAT at
+    the pre-registered 0.36 boundary in the clean pre-2026-09-08 window, and
+    the result replicated in both halves.
+  - The region at or above 0.44 holds about 150 trades in that window. Its
+    3σ minimum detectable effect is about 11 percentage points of win rate,
+    so a quality effect confined above 0.44 cannot be excluded. None is
+    claimed.
+  - The raise is **not** described as improving signal quality anywhere.
+- **Same scale (step 2, `2026-11-14-15m-what-realized-vol-absence-does.md`).**
+  The gate compares `final_score`. `realized_vol_20d` feeds only
+  `effective_score`, which never reaches dispatch. So 0.44 and 0.36 are on
+  the same score scale. What differs at 15m is the gate axis: the L2
+  pattern boost is outcome-fitted on 15m (threshold 50, live since
+  2026-09-08) and inert on 1h.
+- **Reporting rule.** A rate observed at 0.44 is reported as "15m at 0.44".
+  It is never reported as "15m runs at X/day". The 1h figures (28.10 /
+  28.19) are not cited as support for anything at 15m.
+
+## A2. The dedup mirror: a revert carries over too
+
+The gate keys on `(symbol, direction)` with **no timeframe**
+(`telegram_dedup_gate.py`). So the carry-over runs in **both** directions:
+
+- **Flip (1h to 15m).** 1h cards sent in the 12h before the flip suppress
+  15m cards on the same `(symbol, direction)` for up to 12h after it.
+- **Revert (15m to 1h).** 15m cards sent in the 12h before the revert
+  suppress 1h cards for up to 12h after it.
+
+**A quiet 1h stream for up to 12h after a revert is the mirror. It is NOT
+the revert failing.** The revert is read from the lane reads and from 1h
+`predictions` **rows**, never from sends. The probe now detects a revert:
+
+- **State REVERTED:** 15m runs exist, the latest has stopped, and every
+  running read is 1h.
+- **What it prints:** the count of 15m cards sent in the 12h before the
+  revert (the suppressors), 1h rows since the revert, and this note.
+- **What it does not evaluate:** the 15m triggers, which would misfire on a
+  reverted lane.
+
+## A3. The first 12h after ANY flip or revert prove nothing about the bar
+
+- **Hours 0–12 undercount by construction.** That is the carry-over above.
+- **T+30 min and T+6h are structural checks only.** They cover the lane
+  reads, C3, rows written, BTC exactly once, the latency and the off-:00
+  share.
+- **Only hours 12–24 are readable for volume.** The probe prints this beside
+  every count, as `STRUCTURAL ONLY` before 12h.
+- **An undercount can fire trigger 1 early but never clear it.** Window A
+  above 40 inside hours 0–12 is a floor, so trigger 1 stands. A quiet
+  0–12h says nothing.
+
+## A4. Per-site read-back (supersedes trigger 3 item 2's "four lane reads")
+
+The lane is read at each site from **that site's own source** and printed
+per site, never aggregated first:
+
+| site | read from | what it is |
+|---|---|---|
+| host `.env` | grep on the host | DECLARED |
+| container env | `docker inspect .Config.Env` | as CREATED |
+| Settings | fresh interpreter in the container | the container's env, NOT the running process |
+| keepalive fleet | its own heartbeat, plus its own `starting (tf=…)` and per-child start lines since the container started | running |
+| futures_poll fleet | the same, for futures_poll | running |
+| BTC singleton | its rows whose bar closed after the change | running (no heartbeat of its own) |
+| healer C3 | its own heartbeat, `details.c3` (lane, boot grace, expected count) | running |
+
+- **How `.env` reaches the container.** `.env` reaches the backend through
+  compose `env_file:`, not a bind mount. Only `up -d` recreates the
+  container with it. If the host `.env` and the container env disagree on
+  any lane key, **trigger 3 fires**: the container was not recreated.
+- **C3 is read off the running object.** Trigger 2 items 2–4 now read the
+  lane and expected count from the running healer's heartbeat. They no
+  longer use a fresh interpreter. During C3's boot grace the probe reports
+  "in boot grace", which is not a mismatch.
+- **BTC exactly once.** This is added to trigger 3 before the flip. It
+  passes only if:
+  - BTC/USDT has exactly one row per 15m bar-open since the flip.
+    `predictions` has no unique key on `(symbol, timeframe, ts)`, so a
+    second writer shows up as a second row. The baseline is 0 duplicates
+    in 173,308 1h groups over 120 days.
+  - **And** neither fleet's own start log shows BTC/USDT.
+  - **And** each supervisor's own start line is present. If it is missing,
+    the verdict is UNATTESTED, never YES: an incomplete log proves nothing
+    by its silence.
+- **Excluded or unresolved count beside every aggregate.** keepalive: spot
+  cohort minus the excluded singleton, against heartbeat children.
+  futures_poll: cohort against children, producing and dead. C3: expected
+  against fleet + singleton − overlap. BTC: bars written against bars due.
+- **Flip time.** It is now the first bar-open of the **latest** 15m run. A
+  gap of more than 1h starts a new run, so a re-flip after a revert is not
+  dated at the first flip.
+
+## A5. Healer C3 windows at 15m (the operator's item 4)
+
+**The per-pair window scales.** C3 is stale at 2 bars plus 120 s
+(`C3_CLOSE_TO_WRITE_SLACK_SECONDS`): 1,920 s at 15m and 7,320 s at 1h. A
+15m pair is flagged within one bar of a missed write, not four.
+
+**The boot grace did not scale, and it was a blocker. It is fixed before
+the flip.**
+
+- **Before:** a fixed 3,900 s. At 15m, C3 was blind for 65 minutes, four
+  bars, after every container start. The flip **is** a container start.
+- **Now:** one lane bar plus 300 s. That is 1,200 s at 15m and 3,900 s at
+  1h, unchanged.
+- **Effect on the reads:** C3 evaluates from T+20 min. A C3 CRITICAL
+  (trigger 2 item 5) can fire from T+25 min, because the streak needs two
+  ticks. The T+30 min read sees an evaluated C3.
+
+**The 120 s slack removes a false warning at bar close.**
+
+- `predictions.ts` is the bar open, so an on-time pair's newest row is
+  exactly 2 bars old at each close, until the new row lands.
+- At 1h, 14 days to 2026-12-06, 16 C3 warnings were exactly this. Every one
+  was 57–104 s past threshold.
+- At 15m there are four times as many closes.
+- The last write per close (7 days, 168 closes) was p50 55 s and p90 78 s.
+- 120 s removes all 16 of those warnings and no others.
+
+**A symbol rejoining the fleet is excused** (added 2026-12-10, still
+before the flip).
+
+- **The re-read that found it.** In the 96h after #624, C3 warned 29
+  times: 11 were the bar-close edge above, and 18 were a symbol that left
+  the fleet and came back. None was a symbol that had been running and
+  went quiet.
+- **Why a rejoin looks stale.** Its newest row is from the earlier stint,
+  8 hours to 81 days old in those warnings, until its child spawns.
+- **The excuse is narrow.** It needs an earlier snapshot that lacks the
+  symbol. It expires with the new-symbol grace. An excused pair is not
+  counted in the universe-stall ratio, so it cannot hide a real stall.
+- **Net effect:** after this, a C3 warning means a real drop.

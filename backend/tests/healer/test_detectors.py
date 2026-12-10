@@ -1386,9 +1386,9 @@ async def test_c3_pages_on_a_stale_SINGLETON_at_15m(
     assert any(
         i["symbol"] == "BTC/USDT" and i["timeframe"] == "15m" for i in sample
     ), sample
-    # Hand-derived: 900s * 2 = 1800s threshold, reported as such.
+    # Hand-derived: 900s * 2 + 120s close-to-write slack = 1920s.
     btc = next(i for i in sample if i["symbol"] == "BTC/USDT")
-    assert btc["threshold_seconds"] == 1800, btc
+    assert btc["threshold_seconds"] == 1920, btc
     assert btc["age_seconds"] >= 7000, btc
 
 
@@ -1493,7 +1493,8 @@ async def test_c3_pages_on_a_stale_FLEET_symbol_at_15m(
         i["symbol"] == "ALT0/USDT" and i["timeframe"] == "15m" for i in sample
     ), sample
     stale = next(i for i in sample if i["symbol"] == "ALT0/USDT")
-    assert stale["threshold_seconds"] == 1800, stale
+    # 900 * 2 + 120s close-to-write slack.
+    assert stale["threshold_seconds"] == 1920, stale
 
 
 
@@ -1732,13 +1733,13 @@ async def test_c3_whole_15m_fleet_failing_to_spawn_is_a_UNIVERSE_STALL(
 @pytest.mark.parametrize(
     ("snapshot_age_min", "excused"),
     [
-        # Hand-derived at 15m. Staleness allowance = 900 * 2 = 1800s (30m).
-        # Worst case to a NEW symbol's first row = supervisor pickup
-        # (KEEPALIVE_REFRESH_SECONDS = 3600s) + next bar close (900s) =
-        # 4500s (75m). Grace must therefore be pickup + allowance =
-        # 3600 + 1800 = 5400s (90m).
-        (45, True),    # 2700s: past the 30m allowance, inside pickup -- MUST excuse
-        (80, True),    # 4800s: past the 75m worst case, inside the 90m grace
+        # Hand-derived at 15m. Staleness allowance = 900 * 2 + 120 (close-
+        # to-write slack) = 1920s (32m). Worst case to a NEW symbol's first
+        # row = supervisor pickup (KEEPALIVE_REFRESH_SECONDS = 3600s) +
+        # next bar close (900s) = 4500s (75m). Grace must therefore be
+        # pickup + allowance = 3600 + 1920 = 5520s (92m).
+        (45, True),    # 2700s: past the 32m allowance, inside pickup -- MUST excuse
+        (80, True),    # 4800s: past the 75m worst case, inside the 92m grace
         (120, False),  # 7200s: beyond the grace -- a real never-spawned child
     ],
 )
@@ -1789,3 +1790,252 @@ async def test_c3_new_symbol_grace_covers_SUPERVISOR_PICKUP_at_15m(
         flagged = [i for i in findings[0].details["sample"]
                    if i["symbol"] == "NEWBIE/USDT"]
         assert flagged and flagged[0]["never_reported"] is True, findings
+
+
+# ---- C3 windows that must follow the lane (2026-12-06 work order item 4) --
+#
+# The per-pair staleness window was already lane-derived. Two things around
+# it were not: the BOOT GRACE (a fixed 3900s, sized for 1h) and the bar-
+# close edge (no allowance for the row being written after the close).
+# Expected values below are hand-derived from the lane's bar length; none
+# is read back from the code under test.
+
+
+def _all_stale_at(now, symbols, tf):
+    return [
+        {"sym": sym.replace("USDT", "/USDT"),
+         "t": (now - timedelta(hours=6)).isoformat(), "tf": tf}
+        for sym in symbols
+    ]
+
+
+@pytest.mark.parametrize(
+    ("lane", "uptime", "evaluates"),
+    [
+        # 15m: 900 + 300 = 1200s.
+        ("15m", 1199.0, False),
+        ("15m", 1200.0, True),
+        # 1h: 3600 + 300 = 3900s -- unchanged from the old fixed value.
+        ("1h", 3899.0, False),
+        ("1h", 3900.0, True),
+    ],
+)
+@pytest.mark.asyncio
+async def test_c3_boot_grace_is_ONE_LANE_BAR_plus_slack(
+    monkeypatch, lane, uptime, evaluates,
+) -> None:
+    """The grace after a container start must be sized on the lane's bar.
+
+    RAN RED on the fixed 3600 + 300: at 15m and 1200s uptime C3 was still
+    suppressed, and stayed so until 3900s -- 65 minutes, four 15m bars,
+    after every container start. The flip IS a container start, so a 15m
+    fleet that failed to spawn was invisible to C3 for the first hour.
+    """
+    _set_lane(monkeypatch, lane)
+    monkeypatch.setattr(detectors_mod, "_container_uptime_seconds", lambda: uptime)
+    syms = [f"S{i}USDT" for i in range(5)]
+    engine = await _mk_predictions_engine(seed_universe=syms)
+    factory = async_sessionmaker(engine, expire_on_commit=False)
+    now = datetime.now(timezone.utc)
+    await _insert_rows(factory, _all_stale_at(now, syms + ["BTCUSDT"], lane))
+
+    findings = await detect_per_symbol_prediction_freshness(factory)
+
+    view = detectors_mod.c3_running_view()
+    assert view["boot_grace_s"] == {"15m": 1200, "1h": 3900}[lane], view
+    if evaluates:
+        assert findings, f"C3 still suppressed at {uptime}s on {lane}"
+        assert view["suppressed"] is False, view
+    else:
+        assert findings == [], findings
+        assert view["suppressed"] is True, view
+
+
+def test_every_supported_lane_has_a_bar_length_C3_can_size() -> None:
+    """_c3_boot_grace_seconds indexes _TF_SECONDS with no fallback, on purpose.
+
+    So a lane added to the validator without a bar length here must fail
+    HERE, not as a KeyError inside the healer tick.
+    """
+    from app.config import SUPPORTED_LIVE_LANE_TIMEFRAMES
+
+    missing = [tf for tf in SUPPORTED_LIVE_LANE_TIMEFRAMES
+               if tf not in detectors_mod._TF_SECONDS]
+    assert missing == [], missing
+
+
+@pytest.mark.parametrize(
+    ("lane", "bar_s", "past_two_bars_s", "stale"),
+    [
+        # The prod transients, 14 days to 2026-12-06: 57s and 104s were
+        # the smallest and largest margins past 2 bars. On time, not stale.
+        ("15m", 900, 57, False),
+        ("15m", 900, 104, False),
+        # 2 * 900 + 120 = 1920s: 140s past two bars is a missed write.
+        ("15m", 900, 140, True),
+        ("1h", 3600, 104, False),
+        ("1h", 3600, 140, True),
+    ],
+)
+@pytest.mark.asyncio
+async def test_c3_does_not_warn_on_a_row_still_being_written_after_the_close(
+    bypass_c3_boot_grace, monkeypatch, lane, bar_s, past_two_bars_s, stale,
+) -> None:
+    """A healthy pair's newest bar-open is exactly 2 bars old at the close.
+
+    predictions.ts is the bar OPEN. At the instant bar N+1 closes, the
+    newest row is still bar N-1's (2 bars old) until bar N+1's row lands,
+    ~20-80s later. With no allowance, every healer tick in that gap warned
+    about on-time pairs: 16 C3 warnings in 14 days on prod at 1h, and at
+    15m there are four times the closes.
+
+    RAN RED with the slack at 0: the 57s and 104s cases were flagged.
+    """
+    _set_lane(monkeypatch, lane)
+    fleet = [f"F{i}USDT" for i in range(19)]
+    engine = await _mk_predictions_engine(seed_universe=fleet)
+    factory = async_sessionmaker(engine, expire_on_commit=False)
+    now = datetime.now(timezone.utc)
+    await _insert_rows(factory, _fresh_rows(now, fleet, tf=lane, minutes=5))
+    await _insert_rows(factory, [{
+        "sym": "BTC/USDT", "tf": lane,
+        "t": (now - timedelta(seconds=2 * bar_s + past_two_bars_s)).isoformat(),
+    }])
+
+    findings = await detect_per_symbol_prediction_freshness(factory)
+
+    if not stale:
+        assert findings == [], findings
+        return
+    assert len(findings) == 1, findings
+    (btc,) = [i for i in findings[0].details["sample"] if i["symbol"] == "BTC/USDT"]
+    assert btc["threshold_seconds"] == 2 * bar_s + 120, btc
+
+
+@pytest.mark.asyncio
+async def test_c3_running_view_is_what_THIS_process_evaluated(
+    bypass_c3_boot_grace, monkeypatch,
+) -> None:
+    """The healer heartbeat publishes this view; the read-back trusts it.
+
+    Hand-derived: fleet of 4 + the BTC singleton = 5 expected pairs, all on
+    15m. Two are fresh, A2 is 1h old (3600s > 1920s, stale), A3 has no
+    row (never-reported), and BTC is fresh -- so 5 evaluated, 1 stale,
+    1 never-reported. The snapshot is 8h old (28,800s), past the new-
+    symbol grace of 1920 + 3600 = 5520s, so nothing is excused.
+    """
+    _set_lane(monkeypatch, "15m")
+    fleet = ["A0USDT", "A1USDT", "A2USDT", "A3USDT"]
+    engine = await _mk_predictions_engine(
+        seed_universe=fleet, fleet_snapshot_age=timedelta(hours=8),
+    )
+    factory = async_sessionmaker(engine, expire_on_commit=False)
+    now = datetime.now(timezone.utc)
+    await _insert_rows(factory, _fresh_rows(now, ["A0USDT", "A1USDT", "BTCUSDT"],
+                                            tf="15m", minutes=5))
+    await _insert_rows(factory, _fresh_rows(now, ["A2USDT"], tf="15m", minutes=60))
+
+    await detect_per_symbol_prediction_freshness(factory)
+
+    view = detectors_mod.c3_running_view()
+    view.pop("evaluated_at")
+    assert view == {
+        "lane": "15m", "boot_grace_s": 1200, "suppressed": False,
+        "expected": 5, "expected_timeframes": ["15m"],
+        "pairs_evaluated": 5, "stale": 1, "never_reported": 1,
+    }, view
+
+
+# ---- C3: a symbol REJOINING the fleet (2026-12-10) ------------------------
+#
+# Found by the 24h re-read: every C3 warning in the 96h after #624 that was
+# not a bar-close transient (18 of 29) was a symbol that left the fleet and
+# came back. Its newest row is from the earlier stint -- 8 hours to 81 days
+# old -- and its child has not spawned yet. The new-symbol grace covered
+# only pairs with NO rows, so these were flagged every time.
+
+
+def _rejoin_fleet():
+    base = [f"R{i}USDT" for i in range(19)]
+    return base, base + ["BACKUSDT"]
+
+
+@pytest.mark.parametrize(
+    ("snapshot_age", "was_in_previous", "flagged"),
+    [
+        # Rejoined in the latest snapshot, 10 min old: child still spawning.
+        (timedelta(minutes=10), False, False),
+        # Grace at 1h = 7320s staleness + 3600s pickup = 10920s. At 4h
+        # (14400s) it has expired: still silent is a real failed spawn.
+        (timedelta(hours=4), False, True),
+        # NOT a rejoin -- in the fleet all along and silent for 3 days. The
+        # exclusion is for rejoins only, never a blanket one for a young
+        # snapshot, or every refresh would blind C3 to real drops.
+        (timedelta(minutes=10), True, True),
+    ],
+)
+@pytest.mark.asyncio
+async def test_c3_excuses_a_REJOINING_symbol_while_its_child_spawns(
+    bypass_c3_boot_grace, snapshot_age, was_in_previous, flagged,
+) -> None:
+    base, fleet = _rejoin_fleet()
+    engine = await _mk_predictions_engine(
+        seed_universe=base,
+        fleet_symbols=fleet,
+        fleet_snapshot_age=snapshot_age,
+        prev_fleet_symbols=fleet if was_in_previous else base,
+        prev_snapshot_age=timedelta(hours=8),
+    )
+    factory = async_sessionmaker(engine, expire_on_commit=False)
+    now = datetime.now(timezone.utc)
+    await _insert_rows(factory, _fresh_rows(now, base + ["BTCUSDT"]))
+    await _insert_rows(factory, _fresh_rows(now, ["BACKUSDT"], minutes=3 * 24 * 60))
+
+    findings = await detect_per_symbol_prediction_freshness(factory)
+
+    if not flagged:
+        assert findings == [], findings
+        return
+    assert len(findings) == 1, findings
+    assert [i["symbol"] for i in findings[0].details["sample"]] == ["BACK/USDT"]
+
+
+@pytest.mark.asyncio
+async def test_c3_a_REJOIN_does_not_hide_a_whole_fleet_stall(
+    bypass_c3_boot_grace,
+) -> None:
+    """Excused must mean not counted, or a rejoin dilutes the stall ratio.
+
+    Hand-derived: 19 fleet pairs + BTC = 20 evaluated and all 20 stale,
+    so the ratio is 20/20 = 100% and the second tick is CRITICAL. If the
+    excused rejoin were counted, the ratio would be 20/21 = 95%, and a
+    fleet that had stopped entirely would read as a per-symbol drop.
+    """
+    base, fleet = _rejoin_fleet()
+    engine = await _mk_predictions_engine(
+        seed_universe=base,
+        fleet_symbols=fleet,
+        fleet_snapshot_age=timedelta(minutes=10),
+        prev_fleet_symbols=base,
+        prev_snapshot_age=timedelta(hours=8),
+    )
+    factory = async_sessionmaker(engine, expire_on_commit=False)
+    now = datetime.now(timezone.utc)
+    await _insert_rows(factory, _fresh_rows(now, base + ["BTCUSDT"], minutes=5 * 60))
+    await _insert_rows(factory, _fresh_rows(now, ["BACKUSDT"], minutes=3 * 24 * 60))
+    async with factory() as s:
+        await s.execute(sa.text(
+            "INSERT INTO worker_heartbeats (worker_name, beat_at, last_status) "
+            "VALUES ('shadow_worker', :b, 'ok')"
+        ), {"b": (now - timedelta(seconds=30)).isoformat()})
+        await s.commit()
+
+    await detect_per_symbol_prediction_freshness(factory)  # streak 1
+    findings = await detect_per_symbol_prediction_freshness(factory)  # streak 2
+
+    assert len(findings) == 1, findings
+    assert findings[0].severity == "critical", findings
+    assert findings[0].details["stale_count"] == 20, findings
+    assert findings[0].details["total_pairs"] == 20, findings
+    assert "BACK/USDT" not in [i["symbol"] for i in findings[0].details["sample"]]
+
