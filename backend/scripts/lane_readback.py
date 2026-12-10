@@ -695,11 +695,14 @@ async def main() -> int:
         behind = {p: bars_behind(newest.get(p), now, bar_s)
                   for p in fleet_pairs | {SINGLETON}}
         closes_late = (await s.execute(sa.text(
-            "SELECT ts, max(late) FILTER (WHERE late <= :bar) AS last_s, "
-            "count(*) FILTER (WHERE late > :bar) AS over "
-            "FROM (SELECT ts, extract(epoch FROM created_at - ts) - :bar AS late "
-            "      FROM dispatch_decisions WHERE timeframe = :tf "
-            "      AND ts >= now() - interval '26 hours') d GROUP BY ts ORDER BY ts DESC LIMIT 24"
+            "SELECT ts, max(late) FILTER (WHERE had_prev) AS last_s, "
+            "count(*) FILTER (WHERE NOT had_prev) AS catch_up "
+            "FROM (SELECT d.ts, extract(epoch FROM d.created_at - d.ts) - :bar AS late, "
+            "      EXISTS (SELECT 1 FROM predictions p WHERE p.symbol = d.symbol "
+            "              AND p.timeframe = d.timeframe "
+            "              AND p.ts = d.ts - make_interval(secs => :bar)) AS had_prev "
+            "      FROM dispatch_decisions d WHERE d.timeframe = :tf "
+            "      AND d.ts >= now() - interval '26 hours') x GROUP BY ts ORDER BY ts DESC LIMIT 24"
         ), {"tf": target, "bar": bar_s})).all()
         # Hours 12-24 after a flip. Before one, the last 24h on the running
         # lane, as the baseline those hours are read against.
@@ -873,7 +876,8 @@ async def main() -> int:
     print(f"    last decision row per close, newest {len(done)} closes: worst "
           f"{f'{max(done):.0f}s' if done else 'n/a'} of a {bar_s}s bar (1h baseline worst "
           f"{BASELINE_CLOSE_WORST_S:.0f}s, p99 {BASELINE_CLOSE_P99_S:.0f}s); excluded "
-          f"{sum(r.over for r in closes_late)} rows over one bar late (a joining child's catch-up)")
+          f"{sum(r.catch_up for r in closes_late)} rows whose pair had no previous bar "
+          "(a child just started: its first row is a catch-up)")
     # [10] the low side ------------------------------------------------------
     low_cls = ("NOT READABLE until 12h after the flip" if now < low_from else
                low_side_reading(decisions=low.decisions, cleared=low.cleared,
