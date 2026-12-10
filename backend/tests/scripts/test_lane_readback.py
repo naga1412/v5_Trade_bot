@@ -11,16 +11,20 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 
 from scripts.lane_readback import (
+    bars_behind,
     bars_due,
+    flip_bar,
     known,
     lane_runs,
     lane_state,
+    low_side_reading,
     off_hour_share,
     parse_docker_time,
     parse_env_lines,
     percentile,
     spawn_attests,
     spawn_log_summary,
+    staleness_verdict,
     volume_readability,
     volume_trigger,
 )
@@ -229,3 +233,110 @@ def test_a_value_the_beat_does_not_carry_is_NOT_reported_as_zero() -> None:
     assert known({"dead_symbols": ["A/USDT/15m", "B/USDT/15m"]}, "dead_symbols") == 2
     assert known({"children_producing": 6}, "children_producing") == 6
 
+
+
+# --- the low side, and whose fault a stale pair is (Amendment C) ------------
+
+
+def test_a_catch_up_bar_from_BEFORE_the_start_does_not_date_the_flip() -> None:
+    """A futures_poll child writes its last CLOSED bar the moment it starts.
+
+    Container starts 06:05. The child writes the 05:45 bar (closed 06:00,
+    before the start), so the run's first bar-open is 05:45. The flip is
+    dated at the first bar that CLOSED after the start: 06:00 (closes
+    06:15). Dated at 05:45, BTC would read one bar short of due.
+    """
+    start = FLIP + timedelta(minutes=5)
+    opens = [FLIP + timedelta(minutes=m) for m in (-15, 0, 15)]
+    assert flip_bar(opens, start) == FLIP
+
+    # A LATER restart must not re-date the flip: 5h on, the run's first bar
+    # is far older than the start, so it is not a catch-up.
+    assert flip_bar(opens, FLIP + timedelta(hours=5)) == opens[0]
+    # The bar closing exactly AT the start closed before any child ran.
+    assert flip_bar(opens, FLIP) == FLIP
+    # No start time known, or nothing after it yet: the run's own first bar.
+    assert flip_bar(opens, None) == opens[0]
+    assert flip_bar([opens[0]], start) == opens[0]
+
+
+def test_bars_behind_counts_DUE_bars_not_written() -> None:
+    """15m, read at 07:20, slack 120s.
+
+    Bars whose close + 120s has passed: the 07:00 bar closes 07:15, due
+    07:17 -> due. So the newest due bar-open is 07:00. A pair whose newest
+    row is 07:00 is 0 behind; 06:45 is 1; 06:15 is 3. Read at 07:16 the
+    07:00 bar is not due yet, so the newest due is 06:45 and a 06:45 row
+    is 0 behind.
+    """
+    now = _at(1) + timedelta(minutes=20)  # 07:20
+    assert bars_behind(_at(1), now, 900) == 0
+    assert bars_behind(_at(0.75), now, 900) == 1
+    assert bars_behind(_at(0.25), now, 900) == 3
+    assert bars_behind(None, now, 900) is None
+    assert bars_behind(_at(0.75), _at(1) + timedelta(minutes=16), 900) == 0
+    # A row newer than the newest due bar is on time, never negative.
+    assert bars_behind(_at(1.25), now, 900) == 0
+
+
+def _fleet(behind: dict[int, int | None], n: int = 58) -> dict[str, int | None]:
+    """n pairs, all 0 bars behind except the given indexes."""
+    return {f"P{i}/USDT": behind.get(i, 0) for i in range(n)}
+
+
+def test_staleness_says_WHOSE_fault_it_is_because_the_responses_are_opposite() -> None:
+    """58 pairs; 'sustained' is 3 due bars missed; 'broad' is over 10% = 6+.
+
+    10% of 58 is 5.8, so 6 late pairs are the fleet and 5 are symbols.
+    """
+    six = _fleet({i: 3 for i in range(6)})
+    five = _fleet({i: 3 for i in range(5)})
+    assert staleness_verdict(6, six, set(), 10)[0] == "FLEET"
+    assert staleness_verdict(5, five, set(), 10)[0] == "SYMBOLS"
+    # C3 flags pairs but every row is on time: not a lane fault.
+    assert staleness_verdict(4, _fleet({}), set(), 10)[0] == "UNCONFIRMED"
+    # Rows are 3 bars behind and C3 says nothing: the watchdog is blind.
+    assert staleness_verdict(0, six, set(), 10)[0] == "DETECTOR_BLIND"
+    assert staleness_verdict(0, five, set(), 10)[0] == "DETECTOR_BLIND"
+    # C3 suppressed or silent (None) is not the same as C3 saying 0.
+    assert staleness_verdict(None, six, set(), 10)[0] == "FLEET"
+    # Behind, but not for 3 bars: brief.
+    assert staleness_verdict(1, _fleet({0: 2}), set(), 10)[0] == "BRIEF"
+    assert staleness_verdict(0, _fleet({0: 1}), set(), 10)[0] == "BRIEF"
+    assert staleness_verdict(0, _fleet({}), set(), 10)[0] == "FRESH"
+
+
+def test_a_JOINING_pair_is_not_counted_late() -> None:
+    late = _fleet({i: 9 for i in range(6)})
+    joining = {f"P{i}/USDT" for i in range(6)}
+    assert staleness_verdict(0, late, joining, 10)[0] == "FRESH"
+    # Five of the six joining leaves one late: a symbol, not the fleet.
+    assert staleness_verdict(1, late, joining - {"P5/USDT"}, 10)[0] == "SYMBOLS"
+
+
+def test_a_pair_that_never_wrote_is_late_once_three_bars_have_come_due() -> None:
+    """Straight after a flip nothing has rows; that is not yet a fault."""
+    never = _fleet({i: None for i in range(58)})
+    assert staleness_verdict(None, never, set(), 2)[0] == "TOO_EARLY"
+    assert staleness_verdict(58, never, set(), 3)[0] == "FLEET"
+
+
+def test_the_low_side_separates_a_tight_bar_from_a_closed_gate() -> None:
+    """Zero cards, three different causes, three different answers.
+
+    The log records the score verdict even when another gate blocks first,
+    so 'nothing cleared the bar' and 'plenty cleared it and the regime gate
+    stopped them' are different facts about the same zero.
+    """
+    # 900 decisions, none cleared the bar.
+    assert low_side_reading(decisions=900, cleared=0, regime=0, sent=0) == "SCALE"
+    # 40 cleared, the regime gate stopped 38 of them.
+    assert low_side_reading(decisions=900, cleared=40, regime=38, sent=0) == "REGIME"
+    # 40 cleared, regime stopped few, still nothing sent: another gate.
+    assert low_side_reading(decisions=900, cleared=40, regime=5, sent=0) == "OTHER_GATE"
+    # Exactly half is not "most": it stays unexplained by regime.
+    assert low_side_reading(decisions=900, cleared=40, regime=20, sent=0) == "OTHER_GATE"
+    assert low_side_reading(decisions=900, cleared=40, regime=21, sent=0) == "REGIME"
+    # No decisions at all is the lane not running, not a bar.
+    assert low_side_reading(decisions=0, cleared=0, regime=0, sent=0) == "NO_DECISIONS"
+    assert low_side_reading(decisions=900, cleared=40, regime=0, sent=1) == "CARDS"
