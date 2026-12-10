@@ -310,6 +310,20 @@ def _b64_env(name: str) -> str | None:
         return None
 
 
+def known(details: dict, key: str) -> object:
+    """A heartbeat value, or "n/a" when this beat does not carry it.
+
+    futures_poll's periodic beat omits children_producing and dead_symbols
+    (only its refresh beat has them). Rendering a missing dead list as 0
+    would report "none dead" where the truth is "not reported" -- a check
+    that cannot fail. A present empty list is a real 0.
+    """
+    if key not in details or details[key] is None:
+        return "n/a (not in this beat)"
+    v = details[key]
+    return len(v) if isinstance(v, list) else v
+
+
 def _flag(lane: object, target: str) -> str:
     return "  " if lane == target else "!!"
 
@@ -608,8 +622,8 @@ async def main() -> int:
         ("keepalive log", "its own start lines", (ka_log.get("supervisor_tfs") or [None])[-1],
          f"{ka_log.get('pairs')} pairs started, tfs {ka_log.get('tfs')}", attest["ws_keepalive"][1]),
         ("futures_poll fleet", "its own heartbeat", fp.get("timeframe"),
-         f"children {fp.get('children')}, producing {fp.get('children_producing')}",
-         f"cohort {len(fut_pairs)}, dead {len(fp.get('dead_symbols') or [])}, unexplained "
+         f"children {fp.get('children')}, producing {known(fp, 'children_producing')}",
+         f"cohort {len(fut_pairs)}, dead {known(fp, 'dead_symbols')}, unexplained "
          f"{'n/a' if fp.get('children') is None else fp.get('children') - len(fut_pairs)}"),
         ("futures_poll log", "its own start lines", (fp_log.get("supervisor_tfs") or [None])[-1],
          f"{fp_log.get('pairs')} pairs started, tfs {fp_log.get('tfs')}", attest["futures_poll"][1]),

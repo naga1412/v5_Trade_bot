@@ -12,6 +12,7 @@ from datetime import datetime, timedelta, timezone
 
 from scripts.lane_readback import (
     bars_due,
+    known,
     lane_runs,
     lane_state,
     off_hour_share,
@@ -218,4 +219,13 @@ def test_docker_start_time_and_env_block_parse() -> None:
     assert parse_env_lines("#provided\n") == {}
     assert parse_env_lines("#provided\nLIVE_LANE_TIMEFRAME=15m\nMIN_ENTRY_SCORE_LONG=0.44") == {
         "LIVE_LANE_TIMEFRAME": "15m", "MIN_ENTRY_SCORE_LONG": "0.44"}
+
+
+def test_a_value_the_beat_does_not_carry_is_NOT_reported_as_zero() -> None:
+    """futures_poll's periodic beat has no dead_symbols; "n/a", never 0.
+    A present empty list is a real 0; a present list is its length."""
+    assert known({"children": 7}, "dead_symbols") == "n/a (not in this beat)"
+    assert known({"dead_symbols": []}, "dead_symbols") == 0
+    assert known({"dead_symbols": ["A/USDT/15m", "B/USDT/15m"]}, "dead_symbols") == 2
+    assert known({"children_producing": 6}, "children_producing") == 6
 
