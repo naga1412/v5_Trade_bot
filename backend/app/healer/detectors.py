@@ -504,13 +504,15 @@ def _c3_fleet_pickup_seconds() -> int:
 
 async def _c3_fleet_grace_pairs(
     session: AsyncSession, *, now: datetime, threshold_seconds: float,
-) -> set[str]:
-    """Slash-form symbols excused from never-reported on THIS tick.
+) -> tuple[set[str], set[str]]:
+    """Slash-form symbols excused from staleness on THIS tick.
 
     A symbol that joined the fleet in the latest snapshot spawns its child
     on the next keepalive refresh and writes its first row at the next bar
-    close, so for a short window it is legitimately absent. Flagging it
-    would be a standing false positive after every refresh.
+    close, so for a short window it is legitimately absent -- or, if it
+    REJOINED, its newest row is from an earlier stint and legitimately old.
+    Both are excused. Flagging either would be a standing false positive
+    after every refresh.
 
     THE GRACE IS PER SYMBOL, NOT PER SNAPSHOT, and that is the design
     choice. A blanket "skip never-reported while the latest snapshot is
@@ -524,16 +526,22 @@ async def _c3_fleet_grace_pairs(
 
     The singleton is never in this set -- it is not in the snapshot at all,
     so a fleet refresh can excuse nothing about it.
+
+    Returns ``(new, rejoined)``. ``new`` excuses a pair with NO rows; with
+    no earlier snapshot, every member is new. ``rejoined`` excuses a pair
+    with OLD rows, and needs an earlier snapshot that LACKS the symbol:
+    without one, its absence is an assumption, and excusing old rows on
+    an assumption would hide real drops.
     """
     snaps = (await session.execute(sa.text(
         "SELECT DISTINCT snapshot_at FROM live_fleet_universe "
         "ORDER BY snapshot_at DESC LIMIT 2"
     ))).all()
     if not snaps:
-        return set()
+        return set(), set()
     latest = _as_aware(snaps[0].snapshot_at)
     if latest is None or (now - latest).total_seconds() >= threshold_seconds:
-        return set()
+        return set(), set()
     latest_syms = {
         r.symbol for r in (await session.execute(sa.text(
             "SELECT symbol FROM live_fleet_universe WHERE snapshot_at = :t"
@@ -546,7 +554,8 @@ async def _c3_fleet_grace_pairs(
                 "SELECT symbol FROM live_fleet_universe WHERE snapshot_at = :t"
             ), {"t": snaps[1].snapshot_at})).all()
         }
-    return {to_pair(sym) for sym in latest_syms - prev_syms}
+    joined = {to_pair(sym) for sym in latest_syms - prev_syms}
+    return joined, (joined if len(snaps) > 1 else set())
 
 
 async def detect_per_symbol_prediction_freshness(
@@ -640,7 +649,9 @@ async def detect_per_symbol_prediction_freshness(
             )).all()
             shadow_fresh = await _shadow_worker_is_fresh(session, now=now)
             _lane_seconds = _TF_SECONDS.get(lane)
-            grace_pairs: set[str] = (
+            grace_pairs: set[str]
+            rejoined_pairs: set[str]
+            grace_pairs, rejoined_pairs = (
                 await _c3_fleet_grace_pairs(
                     session, now=now,
                     threshold_seconds=(
@@ -648,7 +659,7 @@ async def detect_per_symbol_prediction_freshness(
                         + _c3_fleet_pickup_seconds()
                     ),
                 )
-                if _lane_seconds is not None else set()
+                if _lane_seconds is not None else (set(), set())
             )
     except Exception as e:  # noqa: BLE001
         log.warning("healer C3: query failed: %s", e)
@@ -677,9 +688,23 @@ async def detect_per_symbol_prediction_freshness(
             max_ts = datetime.fromisoformat(max_ts.replace("Z", "+00:00"))
         if max_ts.tzinfo is None:
             max_ts = max_ts.replace(tzinfo=timezone.utc)
-        total_pairs += 1
         age_seconds = (now - max_ts).total_seconds()
-        if age_seconds > _c3_stale_after_seconds(tf_seconds):
+        stale = age_seconds > _c3_stale_after_seconds(tf_seconds)
+        # A REJOINING symbol: in the latest snapshot, absent from the one
+        # before, with rows left over from an earlier stint. Its child
+        # has not spawned yet, so those rows are old by construction --
+        # the same reason never-reported pairs get this grace. Measured
+        # on prod, the 96h after #624 (2026-12-06 to 12-10): 18 of 29 C3
+        # warnings were exactly this, with rows 8h to 81 days old. The
+        # other 11 were the bar-close edge above; none was a symbol that
+        # had been running and went quiet.
+        # Excused pairs are NOT counted in total_pairs: counted, one
+        # rejoin would hold a real whole-fleet stall under 100% and hide
+        # the CRITICAL.
+        if stale and r.symbol in rejoined_pairs:
+            continue
+        total_pairs += 1
+        if stale:
             stale_syms.append({
                 "symbol": r.symbol,
                 "timeframe": tf,

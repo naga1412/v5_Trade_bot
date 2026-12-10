@@ -260,3 +260,17 @@ the flip.**
 - At 15m there are four times as many closes.
 - The last write per close (7 days, 168 closes) was p50 55 s and p90 78 s.
 - 120 s removes all 16 of those warnings and no others.
+
+**A symbol rejoining the fleet is excused** (added 2026-12-10, still
+before the flip).
+
+- **The re-read that found it.** In the 96h after #624, C3 warned 29
+  times: 11 were the bar-close edge above, and 18 were a symbol that left
+  the fleet and came back. None was a symbol that had been running and
+  went quiet.
+- **Why a rejoin looks stale.** Its newest row is from the earlier stint,
+  8 hours to 81 days old in those warnings, until its child spawns.
+- **The excuse is narrow.** It needs an earlier snapshot that lacks the
+  symbol. It expires with the new-symbol grace. An excused pair is not
+  counted in the universe-stall ratio, so it cannot hide a real stall.
+- **Net effect:** after this, a C3 warning means a real drop.

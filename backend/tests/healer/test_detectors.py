@@ -1945,3 +1945,97 @@ async def test_c3_running_view_is_what_THIS_process_evaluated(
         "pairs_evaluated": 5, "stale": 1, "never_reported": 1,
     }, view
 
+
+# ---- C3: a symbol REJOINING the fleet (2026-12-10) ------------------------
+#
+# Found by the 24h re-read: every C3 warning in the 96h after #624 that was
+# not a bar-close transient (18 of 29) was a symbol that left the fleet and
+# came back. Its newest row is from the earlier stint -- 8 hours to 81 days
+# old -- and its child has not spawned yet. The new-symbol grace covered
+# only pairs with NO rows, so these were flagged every time.
+
+
+def _rejoin_fleet():
+    base = [f"R{i}USDT" for i in range(19)]
+    return base, base + ["BACKUSDT"]
+
+
+@pytest.mark.parametrize(
+    ("snapshot_age", "was_in_previous", "flagged"),
+    [
+        # Rejoined in the latest snapshot, 10 min old: child still spawning.
+        (timedelta(minutes=10), False, False),
+        # Grace at 1h = 7320s staleness + 3600s pickup = 10920s. At 4h
+        # (14400s) it has expired: still silent is a real failed spawn.
+        (timedelta(hours=4), False, True),
+        # NOT a rejoin -- in the fleet all along and silent for 3 days. The
+        # exclusion is for rejoins only, never a blanket one for a young
+        # snapshot, or every refresh would blind C3 to real drops.
+        (timedelta(minutes=10), True, True),
+    ],
+)
+@pytest.mark.asyncio
+async def test_c3_excuses_a_REJOINING_symbol_while_its_child_spawns(
+    bypass_c3_boot_grace, snapshot_age, was_in_previous, flagged,
+) -> None:
+    base, fleet = _rejoin_fleet()
+    engine = await _mk_predictions_engine(
+        seed_universe=base,
+        fleet_symbols=fleet,
+        fleet_snapshot_age=snapshot_age,
+        prev_fleet_symbols=fleet if was_in_previous else base,
+        prev_snapshot_age=timedelta(hours=8),
+    )
+    factory = async_sessionmaker(engine, expire_on_commit=False)
+    now = datetime.now(timezone.utc)
+    await _insert_rows(factory, _fresh_rows(now, base + ["BTCUSDT"]))
+    await _insert_rows(factory, _fresh_rows(now, ["BACKUSDT"], minutes=3 * 24 * 60))
+
+    findings = await detect_per_symbol_prediction_freshness(factory)
+
+    if not flagged:
+        assert findings == [], findings
+        return
+    assert len(findings) == 1, findings
+    assert [i["symbol"] for i in findings[0].details["sample"]] == ["BACK/USDT"]
+
+
+@pytest.mark.asyncio
+async def test_c3_a_REJOIN_does_not_hide_a_whole_fleet_stall(
+    bypass_c3_boot_grace,
+) -> None:
+    """Excused must mean not counted, or a rejoin dilutes the stall ratio.
+
+    Hand-derived: 19 fleet pairs + BTC = 20 evaluated and all 20 stale,
+    so the ratio is 20/20 = 100% and the second tick is CRITICAL. If the
+    excused rejoin were counted, the ratio would be 20/21 = 95%, and a
+    fleet that had stopped entirely would read as a per-symbol drop.
+    """
+    base, fleet = _rejoin_fleet()
+    engine = await _mk_predictions_engine(
+        seed_universe=base,
+        fleet_symbols=fleet,
+        fleet_snapshot_age=timedelta(minutes=10),
+        prev_fleet_symbols=base,
+        prev_snapshot_age=timedelta(hours=8),
+    )
+    factory = async_sessionmaker(engine, expire_on_commit=False)
+    now = datetime.now(timezone.utc)
+    await _insert_rows(factory, _fresh_rows(now, base + ["BTCUSDT"], minutes=5 * 60))
+    await _insert_rows(factory, _fresh_rows(now, ["BACKUSDT"], minutes=3 * 24 * 60))
+    async with factory() as s:
+        await s.execute(sa.text(
+            "INSERT INTO worker_heartbeats (worker_name, beat_at, last_status) "
+            "VALUES ('shadow_worker', :b, 'ok')"
+        ), {"b": (now - timedelta(seconds=30)).isoformat()})
+        await s.commit()
+
+    await detect_per_symbol_prediction_freshness(factory)  # streak 1
+    findings = await detect_per_symbol_prediction_freshness(factory)  # streak 2
+
+    assert len(findings) == 1, findings
+    assert findings[0].severity == "critical", findings
+    assert findings[0].details["stale_count"] == 20, findings
+    assert findings[0].details["total_pairs"] == 20, findings
+    assert "BACK/USDT" not in [i["symbol"] for i in findings[0].details["sample"]]
+
