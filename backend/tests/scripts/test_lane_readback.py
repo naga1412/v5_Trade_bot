@@ -251,8 +251,10 @@ def test_a_catch_up_bar_from_BEFORE_the_start_does_not_date_the_flip() -> None:
     assert flip_bar(opens, start) == FLIP
 
     # A LATER restart must not re-date the flip: 5h on, the run's first bar
-    # is far older than the start, so it is not a catch-up.
-    assert flip_bar(opens, FLIP + timedelta(hours=5)) == opens[0]
+    # is far older than the start, so it is not a catch-up. Bars written
+    # after that restart are there to be picked up wrongly.
+    later = [*opens, FLIP + timedelta(hours=5)]
+    assert flip_bar(later, FLIP + timedelta(hours=5)) == opens[0]
     # The bar closing exactly AT the start closed before any child ran.
     assert flip_bar(opens, FLIP) == FLIP
     # No start time known, or nothing after it yet: the run's own first bar.
