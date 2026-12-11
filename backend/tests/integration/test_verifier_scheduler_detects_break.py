@@ -118,8 +118,8 @@ async def test_verifier_detects_tampered_predictions_row(
     # paper_trades + shadow_trades aren't in this test's schema.
     alerts: list[tuple[str, str]] = []
 
-    async def _fake_alert(msg: str, *, severity: str = "warning") -> bool:
-        alerts.append((msg, severity))
+    async def _fake_alert(msg: str, *, level: str = "warning") -> bool:
+        alerts.append((msg, level))
         return True
 
     monkeypatch.setattr(vs, "alert_admin", _fake_alert)
@@ -179,8 +179,8 @@ async def test_verifier_clean_chain_does_not_alert(
 
     alerts: list[tuple[str, str]] = []
 
-    async def _fake_alert(msg: str, *, severity: str = "warning") -> bool:
-        alerts.append((msg, severity))
+    async def _fake_alert(msg: str, *, level: str = "warning") -> bool:
+        alerts.append((msg, level))
         return True
 
     monkeypatch.setattr(vs, "alert_admin", _fake_alert)

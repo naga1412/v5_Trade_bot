@@ -2039,3 +2039,67 @@ async def test_c3_a_REJOIN_does_not_hide_a_whole_fleet_stall(
     assert findings[0].details["total_pairs"] == 20, findings
     assert "BACK/USDT" not in [i["symbol"] for i in findings[0].details["sample"]]
 
+
+# ---- a check that cannot look must not say all is well ------------------
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("detect", [
+    detect_dispatch_error_rate,
+    detect_score_distribution_anomaly,
+    detect_per_symbol_prediction_freshness,
+    detect_blocked_rate_anomaly,
+    detect_rl_checkpoint_load_health,
+])
+async def test_a_check_that_cannot_look_says_so(detect, bypass_c3_boot_grace):
+    """It used to return "found nothing", so the healer never knew."""
+    empty = create_async_engine("sqlite+aiosqlite:///:memory:")
+    with pytest.raises(sa.exc.OperationalError):
+        await detect(async_sessionmaker(empty, expire_on_commit=False))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("table", ["live_fleet_universe", "worker_heartbeats"])
+async def test_c3_says_so_when_it_cannot_read_one_of_its_inputs(
+    table, bypass_c3_boot_grace,
+):
+    engine = await _mk_predictions_engine(seed_universe=["BTCUSDT"])
+    async with engine.begin() as conn:
+        await conn.execute(sa.text(f"DROP TABLE {table}"))
+    with pytest.raises(sa.exc.OperationalError):
+        await detect_per_symbol_prediction_freshness(
+            async_sessionmaker(engine, expire_on_commit=False),
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stale, severity", [(4, "warning"), (5, "critical")])
+async def test_c3_half_the_fleet_stale_is_critical(
+    stale, severity, bypass_c3_boot_grace,
+) -> None:
+    """57 of 58 pairs stale used to be a warning, because only 58 of 58 was not."""
+    engine = await _mk_predictions_engine(
+        seed_universe=[f"SYM{i}USDT" for i in range(9)],
+    )
+    factory = async_sessionmaker(engine, expire_on_commit=False)
+    now = datetime.now(timezone.utc)
+    async with factory() as s:
+        names = ["BTC/USDT"] + [f"SYM{i}/USDT" for i in range(9)]
+        for i, sym in enumerate(names):
+            age = timedelta(hours=6) if i < stale else timedelta(minutes=50)
+            await s.execute(sa.text(
+                "INSERT INTO predictions "
+                "(symbol, timeframe, ts, direction, final_score, confidence) "
+                "VALUES (:sym, '1h', :t, 'LONG', 0.3, 0.6)"
+            ), {"sym": sym, "t": (now - age).isoformat()})
+        await s.execute(sa.text(
+            "INSERT INTO worker_heartbeats (worker_name, beat_at, last_status) "
+            "VALUES ('shadow_worker', :b, 'ok')"
+        ), {"b": (now - timedelta(seconds=30)).isoformat()})
+        await s.commit()
+    found = [
+        f for _ in range(2)
+        for f in await detect_per_symbol_prediction_freshness(factory)
+    ]
+    assert found[-1].severity == severity
+    assert found[-1].details["total_pairs"] == 10

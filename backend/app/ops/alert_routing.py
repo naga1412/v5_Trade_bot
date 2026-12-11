@@ -1,11 +1,8 @@
-"""PR9 alert routing — Telegram > SMTP > logs precedence.
+"""Alert routing — Telegram > SMTP > logs precedence.
 
-Replaces the bare `app.ops.alerts.alert_admin` for stateful-worker
-critical alerts. The existing SMTP-only path stays in place (call
-sites can keep using it for low-severity alerts), but stateful-worker
-watchdog alerts route here so they reach the operator's phone when
-SMTP isn't configured (the common prod case — see KNOWN_ISSUES FU-2
-note about SMTP).
+Every alert meant for the operator goes through here. `app.ops.alerts` is
+email only, and email has never been set up on prod, so anything sent there
+reaches nobody.
 
 Decision order:
   1. If TELEGRAM_BOT_TOKEN + TELEGRAM_CHAT_ID are set:
@@ -16,12 +13,11 @@ Decision order:
      → On failure: fall through to log.
   3. Always emit a log line as the last-resort signal.
 
-`level` is the severity tag. Convention:
-  "critical" — stateful-worker silent for >max_staleness; routes to
-               Telegram first (operator should react fast).
-  "warning"  — stateless-worker silent; routes to SMTP if configured,
-               else logs. Telegram skip is intentional: don't spam.
-  "info"     — diagnostic; logs only (Telegram + SMTP skipped).
+`level` is the severity tag:
+  "info"  — logged only.
+  other   — sent, "warning" included. Warnings used to skip Telegram to
+            avoid spam, which left them nowhere to go. An alarm that is too
+            frequent needs a repeat interval, not a dead channel.
 """
 from __future__ import annotations
 
@@ -84,20 +80,21 @@ async def alert_admin(message: str, *, level: str = "warning") -> bool:
     operator was uninformed — the log line at the end is the
     last-resort signal regardless.
 
-    `level` controls Telegram opt-in: only "critical" tries Telegram.
-    Lower levels skip Telegram to avoid alert spam.
+    `level="info"` is logged and not sent.
     """
     # Always log first — this is the can't-fail audit trail.
     log.warning("alert_admin [%s]: %s", level, message)
 
-    if level == "critical":
-        cfg = _telegram_config()
-        if cfg is not None:
-            token, chat_id = cfg
-            tagged = f"[{level.upper()}] {message}"
-            if await _send_telegram(token, chat_id, tagged):
-                return True
-            # else: fall through to SMTP
+    if level == "info":
+        return False
+
+    cfg = _telegram_config()
+    if cfg is not None:
+        token, chat_id = cfg
+        tagged = f"[{level.upper()}] {message}"
+        if await _send_telegram(token, chat_id, tagged):
+            return True
+        # else: fall through to SMTP
 
     # Try SMTP for anything not handled above.
     try:

@@ -6,9 +6,9 @@ Runs every 5 minutes. For each entry in WORKER_REGISTRY:
   - If staleness > ``max_staleness_seconds``: log.error + alert_admin.
   - For ``stateful=False`` workers that are registered with
     ``app.ops.worker_supervisor``: also call ``supervisor.restart(name)``
-    to cancel the dead task and spawn a fresh one. The respawn is logged
-    with ``action=restarted`` and re-alerts only if the worker stays
-    stale on the next tick.
+    to cancel the dead task and spawn a fresh one. A restart is an attempt,
+    not a recovery: it does not lower the alarm, which is repeated until the
+    worker is seen working again.
 
 Stateful workers (live_worker, shadow_worker, liquidation_monitor,
 telegram_poller, ws_keepalive_task) get ALERT-ONLY treatment regardless.
@@ -97,6 +97,13 @@ _DAILY_CADENCE_S: int = 12 * 60 * 60
 # hits the alarm threshold OR once a non-error beat arrives.
 _ERROR_STREAKS: dict[str, int] = {}
 _LAST_SEEN_BEAT_AT: dict[str, datetime] = {}
+
+# When each worker the watchdog can restart was last reported, so that one it
+# cannot fix is not reported every five minutes. A nightly job is reported
+# once a day: it can't have changed sooner.
+_REPORTED_AT: dict[str, float] = {}
+_REPEAT_S: int = 6 * 60 * 60
+_REPEAT_DAILY_S: int = 24 * 60 * 60
 
 # Name the watchdog uses to record its OWN heartbeat. Without this the
 # watchdog itself is a blind spot — if it crashes silently, the workers
@@ -297,8 +304,14 @@ async def check_all_workers(
                 session_factory, spec.name,
             )
             entry["last_status"] = last_status
-            if last_status == "error" and beat_at is not None:
-                streak = _record_error_streak(spec.name, beat_at)
+            if last_status in ("error", "in_progress") and beat_at is not None:
+                # A run that has only started says nothing about whether the
+                # worker works, so it leaves the count as it was.
+                streak = (
+                    _record_error_streak(spec.name, beat_at)
+                    if last_status == "error"
+                    else _ERROR_STREAKS.get(spec.name, 0)
+                )
                 entry["error_streak"] = streak
                 if streak >= _error_streak_threshold(spec):
                     details = await _fetch_heartbeat_details(
@@ -389,7 +402,24 @@ async def _attempt_restart(name: str) -> bool:
         return False
 
 
-async def _alert_if_dead(statuses: list[dict[str, object]]) -> None:
+def _due(s: dict[str, object], now: float) -> bool:
+    """Is it time to report this worker (again)?"""
+    last = _REPORTED_AT.get(str(s["name"]))
+    allowed = s.get("max_staleness_seconds")
+    daily = isinstance(allowed, (int, float)) and allowed >= _DAILY_CADENCE_S
+    return last is None or now - last >= (_REPEAT_DAILY_S if daily else _REPEAT_S)
+
+
+async def _alert_if_dead(
+    statuses: list[dict[str, object]], *, now: float | None = None,
+) -> None:
+    now = time.time() if now is None else now
+    for s in statuses:
+        # Only a worker seen working has recovered. A restarted one has not
+        # yet, nor has one whose state could not be read.
+        if s["state"] == "ok" and not s.get("error_streak"):
+            _REPORTED_AT.pop(str(s["name"]), None)
+
     # pending_heartbeat / single_shot_completed / starting are intentionally
     # NOT in the alert set — those workers are known-pending instrumentation
     # or single-shot tasks within their grace window, not real failures.
@@ -401,19 +431,27 @@ async def _alert_if_dead(statuses: list[dict[str, object]]) -> None:
     # Restart actions are recorded so the operator can see them in the
     # same alert body as the staleness report.
     restart_results: dict[str, str] = {}
+    report = False
+    due = [str(s["name"]) for s in dead if _due(s, now)]
     for s in dead:
         name = str(s["name"])
+        can_wait = False
         if s.get("stateful"):
-            restart_results[name] = "ALERT-ONLY (stateful)"
-            continue
-        if not worker_supervisor.is_registered(name):
+            action = "ALERT-ONLY (stateful)"
+        elif not worker_supervisor.is_registered(name):
             # Non-stateful but not registered with the supervisor — older
             # workers that still own their own lifecycle in main.py.
             # Falls back to the alert-only path until they migrate.
-            restart_results[name] = "alert (not_supervised)"
-            continue
-        ok = await _attempt_restart(name)
-        restart_results[name] = "restarted" if ok else "restart_FAILED"
+            action = "alert (not_supervised)"
+        elif s["state"] == "heartbeat_error" and name not in due:
+            # It is running, so another restart would achieve nothing.
+            action, can_wait = "already restarted, still failing", True
+        elif await _attempt_restart(name):
+            action, can_wait = "restarted, not yet known to have worked", True
+        else:
+            action = "restart_FAILED"
+        restart_results[name] = action
+        report |= name in due or not can_wait
 
     lines = [f"watchdog: {len(dead)} worker(s) appear DEAD"]
     for s in dead:
@@ -439,16 +477,8 @@ async def _alert_if_dead(statuses: list[dict[str, object]]) -> None:
         )
     body = "\n".join(lines)
     log.error(body)
-    # If every dead worker was successfully restarted, downgrade severity
-    # to "warning" so the operator's pager doesn't fire for self-healed
-    # incidents. Anything left in ALERT-ONLY / restart_FAILED keeps the
-    # critical severity that pages.
-    healed_all = all(
-        v == "restarted" for v in restart_results.values()
-    ) and bool(restart_results)
-    # `level=` (not `severity=`) matches alert_routing's signature.
-    # 'critical' opts into Telegram-first per alert_routing's precedence.
-    await alert_admin(body, level="warning" if healed_all else "critical")
+    if report and await alert_admin(body, level="critical"):
+        _REPORTED_AT.update(dict.fromkeys(due, now))
 
 
 async def _watchdog_loop(
