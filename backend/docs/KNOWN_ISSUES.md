@@ -1949,8 +1949,9 @@ is off.
 or days and recovers only on a restart. The gate fails OPEN: 221 of 1,025
 cards sent 2026-11-10 to 2026-12-11 had no MTF read.
 
-- **Do not merge #629 first.** The brain cron's mistaken restart is what
-  clears the wedge.
+- Fixed by #631. #629 ships after that fix's first clean night: the brain
+  cron's mistaken restart looked like a backstop but did not run on 6, 8, 9 or
+  10 December, and one outage lasted 66 hours.
 - A partial failure is silent in the OTHER direction: a failed timeframe votes
   0, which lowers agreement and blocks the card. BNB read 1 of 6 timeframes at
   2026-12-11 07:00Z.
@@ -1960,3 +1961,22 @@ cards sent 2026-11-10 to 2026-12-11 had no MTF read.
 - The startup pre-warm fetches nothing: it runs before the market listings
   load, and logs 180 `UnresolvedMarket` per start (30 symbols x 6). It skips no
   symbol.
+
+## FU-58 — the MTF client opens a new connection for nearly every request (open, after the 15m trial)
+
+**Filed 2026-12-11.** A burst of 282 requests opened 272 connections under the
+20-request cap, and 282 without it. `_SHARED_POOL_MAX_KEEPALIVE` is 10 and the
+pool holds 20. httpcore 1.0.9 compares that 10 with every open connection, not
+just the idle ones, so each connection is closed as soon as it finishes. With
+keepalive at 20 the same burst opened 20.
+
+It does not leak, but every candle close pays for about 280 fresh TLS
+handshakes. Those may be where the `ConnectTimeout` bursts come from; that is
+not established.
+
+## RESTING — is the MTF gate worth its 2.5 cards a day? (the operator decides, later)
+
+**Filed 2026-12-11.** Over 31 days the gate cost about 2.5 cards a day for no
+detectable quality gain, with the point estimate weakly in its favour: blocked
+cards did 0.16R worse, SE 0.16. Not proof that it earns them. It does not
+reopen the decision in #631 to withhold a card with an unread timeframe.
