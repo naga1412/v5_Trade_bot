@@ -386,3 +386,73 @@ A `futures_poll` child writes its last **closed** bar the moment it starts.
 After the flip that can be a bar from before it, on those pairs only. Dating
 the flip there would make BTC read one bar short. The probe now dates the
 flip at the first bar that closed after the container started.
+
+---
+
+# Amendment D, 2026-12-11: after the flip
+
+This one is written **after** the flip, on the operator's instruction. It
+supersedes trigger 1's threshold. Nothing above is edited.
+
+## D1. Trigger 1 is a share of the same day's 1h count
+
+Trigger 1 no longer fires at 40 cards a day. It fires when, over 24 hours,
+both are true:
+
+- live sent **more than 40** 15m cards, and
+- that is **more than 1.5 times** what 1h would have sent in the same hours.
+
+"What 1h would have sent" is the 1h replay of the hours live scored each
+pair, at 0.36, with the same regime gate and 12h cooldown, times 0.83. Live
+sends 0.83 of what that replay says. `backend/scripts/lane_share.py` works
+it out.
+
+Above 40 cards `lane_readback` says **UNRESOLVED, not a revert signal**. It
+never recommends a revert on volume by itself.
+
+Two further changes:
+
+- The look at 40 cards now also covers the last 24 hours at any time. As
+  first written it ended for good 24 hours after the flip.
+- The two windows of the flip's first day stay, as a look only.
+
+## D2. Why 40 was wrong
+
+40 was set against a bear market. In the replay of 82 days, 19 September to
+9 December, 0.48 passes 40 cards on 31% of days with nothing wrong: 7% in
+bear, 26% in bull and **41% in neutral**. The regime gate lifting would have
+fired it.
+
+## D3. Where 1.5 comes from
+
+σ-provenance: daily 15m-to-1h ratios over those 82 days, 282 pairs, each
+multiplied by every one of the 39 daily live-to-replay ratios seen at 1h
+since 24 October. It is a set of observed ratios, not a fitted distribution.
+
+| Fires above | Ordinary days it would fire on |
+|---|---|
+| 40 cards alone (the old rule) | 31% |
+| 40 cards and 1.4 times | 2.4% |
+| **40 cards and 1.5 times** | **1.3%** |
+| 40 cards and 1.6 times | 0.5% |
+| 40 cards and 2.0 times | 0% |
+
+1.5 is the lowest round figure that ordinary days pass less than 2% of the
+time. The replay alone gives a typical day of 0.83, weekdays 0.94 and
+weekends 0.58. On the 22 days above 40 cards, its highest is 1.38.
+
+**What it can miss.** A fault that adds less than half again to a busy day
+does not fire it. Nor does any fault on a day below 40 cards.
+
+## D4. The two contaminated pairs
+
+The operator asked for the distribution with and without the two
+contaminated pairs recorded in FU-48, in case they moved the threshold.
+
+They cannot move it. They are two matched shadow trades of 5 September, so
+they are before the window, and the replay reads public prices rather than
+trade records. FU-48 was later closed with "Measurement impact: NONE".
+
+The check that does bear on it is dropping each of the 229 pairs that sent
+anything, one at a time. The pooled ratio stays between 0.809 and 0.819, so
+no single pair sets the threshold.

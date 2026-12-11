@@ -20,6 +20,7 @@ from __future__ import annotations
 import argparse
 import json
 import random
+import urllib.error
 import urllib.request
 from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
@@ -49,25 +50,36 @@ Row = tuple[str, str, int, float, float, str, str, float]
 def klines(sym: str, tf: str, start: int, end: int) -> list[list[float]]:
     from app.data.bar_fetch import resolve_klines_url
 
-    # Every symbol listed above has a spot pair. One that does not must not
-    # come back as "no bars": that reads as "no signals", so it raises.
-    base = resolve_klines_url("established_top20")
+    # Spot, or futures for a pair spot does not trade: it refuses some, and for
+    # a ticker it has delisted it answers with no bars. Neither having them
+    # raises, because "no bars" would read as "no signals".
+    need = (end - start) // SECONDS[tf]
+    for market in ("established_top20", "futures_poll"):
+        out = _bars(resolve_klines_url(market), sym, tf, start, end)
+        if sum(start <= r[0] // 1000 < end for r in out) >= need:
+            return out
+    raise RuntimeError(f"{sym}/{tf}: fewer than the {need} bars asked for")
+
+
+def _bars(base: str, sym: str, tf: str, start: int, end: int) -> list[list[float]]:
     out: list[list[float]] = []
     t = (start - WARMUP_BARS * SECONDS[tf]) * 1000
     while t <= end * 1000:
         url = (f"{base}?symbol={sym}USDT&interval={tf}&startTime={t}"
                f"&endTime={end * 1000}&limit=1000")
-        with urllib.request.urlopen(url, timeout=30) as r:
-            rows = json.loads(r.read())
+        try:
+            with urllib.request.urlopen(url, timeout=30) as r:
+                rows = json.loads(r.read())
+        except urllib.error.HTTPError as e:
+            if e.code != 400:
+                raise
+            return []
         if not rows:
             break
         out += [[r[0], *map(float, r[1:6])] for r in rows]
         t = rows[-1][0] + SECONDS[tf] * 1000
         if len(rows) < 1000:
             break
-    need = (end - start) // SECONDS[tf]
-    if sum(start <= r[0] // 1000 < end for r in out) < need:
-        raise RuntimeError(f"{sym}/{tf}: fewer than the {need} bars asked for")
     return out
 
 
