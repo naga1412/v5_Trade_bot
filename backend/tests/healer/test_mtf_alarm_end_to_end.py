@@ -27,7 +27,7 @@ class Server:
 
     def __init__(self) -> None:
         self.received: list[str] = []
-        self.telegram_up = True
+        self.telegram_up = self.receipts = True
         self.klines_up = True
         self._open: set[asyncio.Task] = set()
 
@@ -55,9 +55,9 @@ class Server:
                     text = json.loads(await r.readexactly(length))["text"]
                     if self.telegram_up:
                         self.received.append(text)
-                        body = json.dumps({"ok": True, "result": {
-                            "message_id": 700 + len(self.received),
-                            "chat": {"type": "private"}}})
+                        receipt = {"message_id": 700 + len(self.received)}
+                        body = json.dumps({
+                            "ok": True, "result": receipt if self.receipts else {}})
                     else:
                         status, body = 502, "{}"
                 w.write(f"HTTP/1.1 {status} X\r\nContent-Type: application/json\r\n"
@@ -120,8 +120,9 @@ async def test_an_alarm_raised_while_telegram_is_down_arrives_when_it_is_back(wo
 
 
 @pytest.mark.asyncio
-async def test_a_drill_whose_messages_do_not_arrive_fails(world):
-    world.telegram_up = False
+async def test_a_drill_with_no_receipt_from_telegram_fails(world):
+    """Sent is not arrived: Telegram's own message id is the evidence."""
+    world.receipts = False
     symbols = [f"S{i}USDT" for i in range(40)]
     assert await drill.run(drill.Phone(), world.url, symbols, None)
 
