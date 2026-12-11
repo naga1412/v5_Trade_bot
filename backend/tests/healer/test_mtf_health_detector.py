@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import json
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -234,6 +235,47 @@ async def test_the_two_alarms_do_not_silence_each_other():
     dark = await _db([("15m", now - timedelta(hours=1), {})] * 100)
     found = await c7.detect_mtf_health(dark, now=now + timedelta(minutes=5))
     assert len(found) == 1 and "0%" in found[0].summary
+
+
+# ---- the drill on the running backend ------------------------------------
+
+
+@pytest.fixture
+def drill_file(monkeypatch, tmp_path):
+    f = tmp_path / "drill"
+    monkeypatch.setattr(c7, "DRILL_FILE", f)
+    return f
+
+
+@pytest.mark.asyncio
+async def test_a_drill_pages_once_with_the_real_reading(drill_file):
+    db = await _db(_rows(100, 6))
+    drill_file.touch()
+    found = await c7.detect_mtf_health(db, now=NOW)
+    assert [f.severity for f in found] == ["critical"]
+    assert found[0].summary.startswith("DRILL")
+    assert found[0].details == {"coverage": 1.0, "bars": 100}
+    assert await c7.detect_mtf_health(db, now=NOW) == []
+
+
+@pytest.mark.asyncio
+async def test_a_drill_that_could_read_nothing_stays_quiet(drill_file):
+    """Its message is the proof that the running alarm reads real data."""
+    drill_file.touch()
+    assert await c7.detect_mtf_health(await _db(_rows(29, 6)), now=NOW) == []
+
+
+@pytest.mark.asyncio
+async def test_a_drill_does_not_silence_a_real_outage(drill_file):
+    drill_file.touch()
+    assert await c7.detect_mtf_health(await _db(_rows(100, 0)), now=NOW)
+    found = await c7.detect_mtf_health(await _db(_rows(100, 0)), now=NOW)
+    assert len(found) == 1 and not found[0].summary.startswith("DRILL")
+
+
+def test_the_probe_touches_the_file_the_alarm_looks_for():
+    workflow = Path(__file__).parents[3] / ".github/workflows/ops-debug.yml"
+    assert f"touch {c7.DRILL_FILE.as_posix()}" in workflow.read_text(encoding="utf-8")
 
 
 # ---- wiring --------------------------------------------------------------
