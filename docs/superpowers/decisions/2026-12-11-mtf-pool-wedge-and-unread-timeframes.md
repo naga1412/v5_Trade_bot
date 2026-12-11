@@ -9,6 +9,11 @@ The multi-timeframe (MTF) check would stop reading any data and stay that way
 until the backend restarted, for hours or days at a time. From 2026-11-10 to
 2026-12-11, 221 of 1,025 cards (22%) went out without the check.
 
+That 22% was not spread thinly. In 154 of 743 hours (21%) no pair was read at
+all, so the gate was off for every card, and those hours hold 86% of the
+unchecked cards. The longest such stretch ran 66 hours, from 23:00 UTC on
+7 December to 17:00 UTC on 10 December: 65 cards went out, all unchecked.
+
 When only some timeframes failed, the opposite happened. A dead timeframe was
 recorded as a vote of 0, which the gate counts as "does not agree", so cards
 whose readable timeframes all agreed were blocked.
@@ -50,6 +55,13 @@ Do not count on the 03:30 UTC restart to clear it. It did not happen on 6, 8,
 
 ## The decision: withhold, not send with a label
 
+Cards are withheld so that the gate means what it says, and so that missing
+data is never read as harmless. It is **not** because the gate is known to
+protect card quality. Over 31 days it cost about 2.5 cards a day for no
+detectable gain: the cards it blocked did 0.16R worse (SE 0.16), one standard
+error, weakly in its favour. Whether it is worth 2.5 cards a day is the
+operator's to decide later, and does not reopen this decision.
+
 Under it, none of the 221 unchecked cards would have gone out;
 they would have been tried again on each new bar. `MTF_UNREAD_BLOCKS=false`
 puts the old behaviour back.
@@ -58,9 +70,10 @@ puts the old behaviour back.
 
 - **Stop-loss cooldown** (`cooldown_compute.py`) treats a missing agreement as
   0. It can only withhold a card, on a symbol that was just stopped out.
-- **Waiting for a slot has no time limit.** If Binance is slow enough for every
-  request to take its full 2 seconds, the last symbol's check finishes about
-  28 seconds after the close.
+- **Waiting for a slot has no time limit.** If Binance stops answering, the last
+  symbol's check finishes about 28 seconds after the close. If it is only very
+  slow it could take about 85, because connecting, encrypting and replying each
+  get their own 2 seconds.
 
 ## Standing rule: save the container log before recreating it
 
