@@ -78,6 +78,11 @@ async def read_votes(symbols: Sequence[str]) -> list[dict[str, int]]:
     return [m.directions if m else {} for m in got]
 
 
+def share_read(votes: list[dict[str, int]]) -> float:
+    unread = sum(len(mtf.unread_timeframes(v)) for v in votes)
+    return 1 - unread / (len(votes) * len(mtf.TIMEFRAMES))
+
+
 class Bars:
     """A predictions table in memory, so the drill's bars never touch prod's."""
 
@@ -135,6 +140,11 @@ async def run(
 
     async def no_record(*a: Any, **k: Any) -> None: ...
 
+    def check(why: str, good: bool, got: object) -> None:
+        print(f"{'PASS' if good else 'FAIL'}  {why}", flush=True)
+        if not good:
+            wrong.append(f"{why}: got {got}")
+
     async def tick(sessions: Any, detect: Any, expect: str | None, why: str) -> None:
         before = len(phone.sent)
         runner._DETECTORS = (("C7_mtf_health", detect),)
@@ -144,9 +154,7 @@ async def run(
             not new if expect is None
             else len(new) == 1 and expect in new[0][0] and new[0][1] is not None
         )
-        print(f"{'PASS' if good else 'FAIL'}  {why}", flush=True)
-        if not good:
-            wrong.append(f"{why}: got {counts} {new}")
+        check(why, good, (counts, new))
 
     runner.alert_admin = alert  # type: ignore[assignment]
     runner.record_finding = no_record  # type: ignore[assignment]
@@ -170,9 +178,13 @@ async def run(
     await tick(bars.sessions, detect, "6 times", "client broken 3 more times")
 
     ok, dead = symbols[:READ_OK], symbols[READ_OK:READ_OK + READ_DEAD]
-    await bars.add(await read_votes(ok))
+    votes = await read_votes(ok)
+    check("reads work before anything is broken", share_read(votes) > 0.9, votes)
+    await bars.add(votes)
     await lose_every_connection(mtf.get_rate_client(), url)
-    await bars.add(await read_votes(dead))
+    votes = await read_votes(dead)
+    check("reads fail once the client is broken", share_read(votes) == 0, votes)
+    await bars.add(votes)
     await tick(bars.sessions, detect, "read only", "a third of the reads lost")
     await tick(bars.sessions, detect, None, "no repeat while it is no worse")
     await lose_every_connection(mtf.get_rate_client(), url)
@@ -194,7 +206,7 @@ async def main() -> int:
     sessions = get_session_factory()
     async with sessions() as s:
         live = (await s.execute(sa.text(
-            "SELECT DISTINCT symbol FROM predictions WHERE timeframe = :tf "
+            "SELECT DISTINCT replace(symbol, '/', '') AS symbol FROM predictions WHERE timeframe = :tf "
             "AND ts > now() - interval '1 hour' ORDER BY symbol"
         ), {"tf": c7.live_lane_timeframe()})).scalars().all()
     symbols = [x for x in live if mtf._resolve_symbol_url(x)]

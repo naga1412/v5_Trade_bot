@@ -28,6 +28,7 @@ class Server:
     def __init__(self) -> None:
         self.received: list[str] = []
         self.telegram_up = True
+        self.klines_up = True
         self._open: set[asyncio.Task] = set()
 
     async def __aenter__(self) -> Server:
@@ -49,7 +50,7 @@ class Server:
                 while (h := await r.readline()) not in (b"\r\n", b""):
                     if h.lower().startswith(b"content-length:"):
                         length = int(h.split(b":")[1])
-                status, body = 200, KLINES
+                status, body = (200, KLINES) if self.klines_up else (400, "{}")
                 if line.startswith(b"POST"):
                     text = json.loads(await r.readexactly(length))["text"]
                     if self.telegram_up:
@@ -123,3 +124,15 @@ async def test_a_drill_whose_messages_do_not_arrive_fails(world):
     world.telegram_up = False
     symbols = [f"S{i}USDT" for i in range(40)]
     assert await drill.run(drill.Phone(), world.url, symbols, None)
+
+
+@pytest.mark.asyncio
+async def test_a_drill_whose_reads_never_worked_fails(world, monkeypatch):
+    """Its first run on prod asked Binance for AAVE/USDT, and did not notice."""
+    async def skip(*_) -> None: ...
+
+    monkeypatch.setattr(drill, "break_client", skip)
+    world.klines_up = False
+    symbols = [f"S{i}USDT" for i in range(40)]
+    wrong = await drill.run(drill.Phone(), world.url, symbols, None)
+    assert any("reads work" in w for w in wrong)
