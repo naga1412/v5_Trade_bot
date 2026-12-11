@@ -8,6 +8,11 @@ scored, 19 September to 10 December 2026, with today's gates: 12 bear weekdays,
 (0.75 for pairs outside the 42 that figure was measured on). Calibrating each
 regime and side separately instead moves no figure at 0.48 by more than 3.
 
+The regime is a first-order driver of the bar, not a correction to it. Bear at
+0.48 and neutral at 0.52 send about the same, so a 0.04 move in the bar absorbs
+a whole regime change; moving the lane from 1h to 15m took 0.12. Deciding the
+bar again starts from there.
+
 One weekday varies widely around these: at 0.48, from 8 to 49 in bear, 21 to 73
 in neutral, 10 to 71 in bull.
 """

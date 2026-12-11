@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import json
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 import sqlalchemy as sa
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -49,6 +50,10 @@ REPEAT_EVERY = timedelta(hours=6)
 # How much worse it must get to page again before REPEAT_EVERY is up.
 WORSE_REBUILDS: int = 3
 WORSE_COVERAGE: float = 0.20
+
+# Create this in the running container and the next tick pages with the reading
+# it has, whatever that is. It is the only proof that this process runs the alarm.
+DRILL_FILE = Path("/tmp/drill_mtf_health")  # noqa: S108
 
 _BAR_LENGTH = {"15m": timedelta(minutes=15), "1h": timedelta(hours=1)}
 
@@ -115,12 +120,14 @@ async def detect_mtf_health(
             {"rebuilds": rebuilds},
         ))
 
+    drill = DRILL_FILE.exists()
+    DRILL_FILE.unlink(missing_ok=True)
     bars, coverage = await _coverage(session_factory, now)
     if bars < MIN_BARS:
         pass  # too little to say it is broken, or that it has recovered
-    elif coverage >= COVERAGE_FLOOR:
+    elif coverage >= COVERAGE_FLOOR and not drill:
         _paged.pop("coverage", None)
-    elif _due("coverage", now, 1 - coverage, WORSE_COVERAGE):
+    elif drill or _due("coverage", now, 1 - coverage, WORSE_COVERAGE):
         effect = (
             "Cards missing that data are being held back."
             if get_settings().MTF_UNREAD_BLOCKS
@@ -128,6 +135,7 @@ async def detect_mtf_health(
         )
         found.append(HealerFinding(
             DETECTOR_NAME, "critical",
+            f"{'DRILL. ' if drill else ''}"
             f"The multi-timeframe check read only {coverage:.0%} of its data "
             f"in the last 2 hours; normal is 100%, and this alarm is at "
             f"{COVERAGE_FLOOR:.0%}. {effect}",
