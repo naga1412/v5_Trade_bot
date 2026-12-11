@@ -65,6 +65,7 @@ on:
           - mfe-mae-curve # READ-ONLY: Phase 1 MFE study — fetches 1h Binance klines per LONG shadow_trade (entry_score>=0.36, 60d, blacklist excluded, top-20 at time-of-trade + ranks_21_30 for comparison). Computes MFE_R / MAE_R per trade; per TP_R in {0.5..2.0} reports implied_WR, expectancy_R, after-fee variant + SL-near-miss autopsy. ~5min runtime.
           - shadow-variant-rolling-report # READ-ONLY: paired-Δ analysis on shadow_trade_variants (Amendment 3 breakeven lane). Per (variant_name, cohort=atr_bound|cap_bound|aggregate, timeframe, window in {7,30,60,90}d): n_paired, n_armed, share_armed, mean paired Δ_gross ± SE. Also prints per-cohort DECISION rule (PASS/FAIL/NOT-YET-N at n>=100) + EARLY directional read at n>=30 + leader trigger. Filters: direction=LONG, entry_score>=0.36, blacklist excluded, top-20 rank at trade-open (BTCUSDT exempt). Δ_after_fee asserted == Δ_gross (paired fees cancel; divergence flagged as BUG).
           - simulate-15m-dispatch # READ-ONLY (2026-12-06), step 3 of the 15m-lane work order: replays score -> mtf low-agreement -> higher-tf veto -> 12h dedup over historical 15m shadow_trades at candidate thresholds (0.30-0.44) and reports dispatches/day, for 30d and 90d. NOT raw crossing counts. Thresholds below 0.30 cannot be simulated: predictions holds ZERO 15m rows (verified), so the only 15m score history is shadow entry_score, which the shadow bar floors at 0.30. One open shadow position per symbol+tf hides re-crossings during a hold, so candidates are a LOWER bound. CALIBRATED FIRST on the lane with a known answer: the same simulator on 1h shadow vs the OBSERVED 1h dispatch_decisions stream, RE-QUERIED for the same 30-day window every run (an earlier hardcoded value had drifted 22 days out of window). It is a BRACKET test, not an equality test: production's 1h gate applies the L2 boost and shadow_trades carries no layer2 columns to replay it from, so the claim is observed-inside-[all penalised .. all boosted]. If observed falls OUTSIDE, the probe says so and the 15m sweep is unvalidated. Dedup held at 12h deliberately (over-suppresses at 15m, the safe direction for a manual verifier). Pipes the REPO's copy of backend/scripts/simulate_15m_dispatch.py over stdin, so it runs before deploy. Writes nothing. Ignores TARGET input.
+          - log-dump-check # READ-ONLY: counts the validator ticks and partial MTF failures INSIDE the newest saved backend log (scripts/dump_container_log.sh), and in the running container. Writes nothing. Ignores TARGET input.
           - lane-readback # READ-ONLY (2026-12-06), steps 5+6 of the 15m-lane work order: reads the live lane back OFF THE RUNNING OBJECT and evaluates the PRE-REGISTERED rollback triggers (docs/superpowers/decisions/2026-12-06-15m-lane-rollback-triggers-preregistration.md). Four independent reads of the lane: [1] Settings in the container, [2] the keepalive + futures_poll supervisors' OWN heartbeat details (the timeframe each is running), [3] what is actually written to predictions incl. the BTC singleton (no supervisor heartbeat of its own), [4] healer C3's OWN expected-pair computation vs an independent fleet+singleton count, with fresh/stale/never-reported. Flip time is READ FROM THE DATA (first 15m prediction; the live lane wrote none before). After the flip: [5] 15m volume in window A [0,24h) and window B [12h,24h) x2 (dedup carry-over), dedup suppression rate, all outcomes; [6] bar close -> decision latency median/p90 vs the 1h baseline 23.78s/54.33s, and the share of sends on :15/:30/:45 closes. Prints VERDICTS; exits 0 regardless. Pipes the REPO's backend/scripts/lane_readback.py over stdin. Writes nothing. Ignores TARGET input.
           - settings-check # READ-ONLY: print selected Settings values from the RUNNING backend container (LIVE_COOLDOWN_ENABLED, SHADOW_TIMEFRAMES, MIN_ENTRY_SCORE_LONG, etc.) — verifies deployed env vs code defaults per operator's 2026-07-30 rule "never state env-gated behavior from a config.py default."
           - render-cohort-cards # READ-ONLY, Phase 4 Task 18 item 3: renders (does NOT send) the real Telegram card for one liquidity_added_spot and one futures_poll symbol, using the CURRENTLY DEPLOYED render_message + the real, currently-persisted liquidity numbers from the latest live_fleet_universe snapshot (highest-qvol symbol per cohort) -- not a unit test asserting the format, the actual output the real code produces from real current data. entry/SL/TP/margin are synthetic placeholder values (matching admin_test_trade.py's own precedent) since this proves the cohort banner + liquidity-figures rendering, not a real trade setup. No DB writes, no Telegram send -- prints the rendered body text only.
@@ -1205,6 +1206,9 @@ jobs:
                 "cd $DIR_DEFAULTED && docker compose exec -T backend python -" \
                 < backend/scripts/simulate_15m_dispatch.py
               ;;
+            log-dump-check)
+              ssh -i ~/.ssh/hetzner_key "$USER_DEFAULTED@$HETZNER_HOST" "bash -s" < scripts/check_log_dump.sh
+              ;;
             lane-readback)
               # Repo file over stdin -- one source of truth, runs before
               # the script is deployed. No base64 copy (#600).
@@ -1222,19 +1226,47 @@ jobs:
               KEYS='^(LIVE_LANE_TIMEFRAME|MIN_ENTRY_SCORE_LONG|MIN_ENTRY_SCORE_SHORT)='
               STARTED=$(ssh -i ~/.ssh/hetzner_key "$SSH_T" \
                 "docker inspect tr-backend --format '{{.State.StartedAt}}'")
+              CREATED=$(ssh -i ~/.ssh/hetzner_key "$SSH_T" \
+                "docker inspect tr-backend --format '{{.Created}}'")
+              RESTARTS=$(ssh -i ~/.ssh/hetzner_key "$SSH_T" \
+                "docker inspect tr-backend --format '{{.RestartCount}}'")
+              # What could end the container on its own, read-only: the
+              # other containers' start times, a held reboot and whether
+              # unattended-upgrades would take it, and the nightly brain
+              # cron (it restarts the backend if it activates a candidate).
+              ssh -i ~/.ssh/hetzner_key "$SSH_T" \
+                "echo '[host] containers:'; docker ps --format '{{.Names}}' | xargs docker inspect --format '  {{.Name}} status={{.State.Status}} restarts={{.RestartCount}} started={{.State.StartedAt}}'; \
+                 echo '[host] uptime:' \$(uptime -s); \
+                 echo '[host] reboot-required:' \$(test -f /var/run/reboot-required && echo yes || echo no) \$(cat /var/run/reboot-required.pkgs 2>/dev/null | sort -u | tr '\n' ' '); \
+                 echo '[host] unattended-upgrades:'; apt-config dump 2>/dev/null | grep -iE 'Unattended-Upgrade::(Automatic-Reboot|Remove|Package-Blacklist)|APT::Periodic::Unattended' ; \
+                 echo '[host] apt timers:'; systemctl list-timers apt-daily-upgrade.timer --no-pager 2>/dev/null | head -2; \
+                 echo '[host] scheduled shutdown:' \$(cat /run/systemd/shutdown/scheduled 2>/dev/null | tr '\n' ' '); \
+                 echo '[host] disk:'; df -h / /var/lib/docker | sort -u; docker system df 2>/dev/null; docker inspect tr-backend --format '  backend log driver={{.HostConfig.LogConfig.Type}} {{.HostConfig.LogConfig.Config}}'; ls -la \$(docker inspect tr-backend --format '{{.LogPath}}')* 2>/dev/null | cut -c20-60; du -sh /var/lib/docker/volumes/* 2>/dev/null | sort -rh | head -6;                  if [ '$SINCE' = 'disk' ]; then                    for k in 1 2; do date -u +%H:%M:%S; docker ps --no-trunc --format '{{.ID}} {{.Names}}' | while read c nm; do echo \"  \$(stat -c %s /var/lib/docker/containers/\$c/\$c-json.log) \$nm\"; done | sort -rn | head -5; df -k / | tail -1; [ \$k = 1 ] && sleep 90; done;                    docker ps --no-trunc --format '{{.ID}} {{.Names}}' | while read c nm; do echo \"\$(stat -c %s /var/lib/docker/containers/\$c/\$c-json.log) /var/lib/docker/containers/\$c/\$c-json.log \$nm\"; done | sort -rn | head -2 | while read sz f nm; do echo \"[disk] \$nm: \$f\"; head -c 160 \$f; echo; echo '  ...last lines by level:'; tail -c 3000000 \$f | grep -aoE 'level=[a-z]+|INFO|WARNING|ERROR' | sort | uniq -c | sort -rn | head -5; tail -c 900 \$f; echo; done;                    docker info --format 'live-restore={{.LiveRestoreEnabled}} driver={{.LoggingDriver}}'; cat /etc/docker/daemon.json 2>/dev/null; fi;                  echo '[host] memory used %:' \$(free | awk '/^Mem:/ {printf \"%d\", (\$3/\$2)*100}') '(watchdog.sh restarts the backend above 90)';                  echo '[host] brain cron, last 2 nights:'; ls -t /var/log/*brain* /opt/trading-radar/logs/*brain* 2>/dev/null | head -3; grep -hE '▶|✓|✗|restart|gate_' /var/log/trading-radar-brain-cron.log 2>/dev/null | tail -24 | cut -c1-180;                  echo '[host] watchdog actions, last 5:'; grep -hE 'EXEC|restarted|ACTION' /var/log/trading-radar-watchdog.log 2>/dev/null | tail -5 | cut -c1-180;                  echo '[host] watchdog, disk alarm (what it detected and when it messaged):'; grep -ahE 'NEW:|RESOLVED:|PERSIST-ESCALATE:' /var/log/trading-radar-watchdog.log 2>/dev/null | grep -aiE 'disk' | uniq | tail -12 | cut -c1-200; echo \"  ticks suppressed as PERSISTING, disk: \$(grep -ahE 'PERSISTING' /var/log/trading-radar-watchdog.log 2>/dev/null | grep -aciE 'disk')\"; grep -ahE 'PERSISTING' /var/log/trading-radar-watchdog.log 2>/dev/null | grep -aiE 'disk' | sed -n '1p;\$p' | cut -c1-160; grep -aE 'EXEC' /var/log/trading-radar-watchdog.log 2>/dev/null | tail -3 | cut -c1-160; ls -la --time-style=long-iso /var/log/trading-radar-watchdog.log* /var/lib/trading-radar/persist-counts 2>/dev/null;                  echo '[host] crontab:'; crontab -l 2>/dev/null | grep -vE '^ *(#|$)' | cut -c1-120" || true
               CENV=$(ssh -i ~/.ssh/hetzner_key "$SSH_T" \
                 "docker inspect tr-backend --format '{{range .Config.Env}}{{println .}}{{end}}' | grep -E '$KEYS' || true")
               HENV=$(ssh -i ~/.ssh/hetzner_key "$SSH_T" \
                 "grep -E '$KEYS' $DIR_DEFAULTED/.env || true")
-              SPAWN=$(ssh -i ~/.ssh/hetzner_key "$SSH_T" \
-                "cd $DIR_DEFAULTED && docker compose logs --no-log-prefix --since '$STARTED' backend 2>&1" \
-                | python3 backend/scripts/lane_readback.py --spawn-log)
+              ssh -i ~/.ssh/hetzner_key "$SSH_T"                 "cd $DIR_DEFAULTED && docker compose logs --no-log-prefix --since '$STARTED' backend 2>&1"                 > /tmp/backend.log
+              SPAWN=$(python3 backend/scripts/lane_readback.py --spawn-log < /tmp/backend.log)
+              # Load at 4x cadence, counted from this container's own log.
+              n() { grep -cE "$1" /tmp/backend.log || true; }
+              tally() { grep -oE "$1" /tmp/backend.log | sort | uniq -c | sort -rn | head -"${2:-12}" || true; }
+              echo "[log] this container: $(wc -l < /tmp/backend.log) lines, $(du -h /tmp/backend.log | cut -f1); query_guard $(n query_guard); Traceback $(n 'Traceback \(most'); ERROR $(n ' ERROR '); kline socket failures $(n 'BinanceKlineStream.*failed'); dispatch failures $(n 'dispatch_if_eligible failed|dispatch_decision_log_failed')"
+              echo '[log] ERROR/WARNING by logger, every one:'; tally ' (ERROR|WARNING) [a-z_A-Z.0-9]+:' 40
+              echo '[log] ERROR lines (not the watchdog), newest 45:'; { grep -E ' ERROR ' /tmp/backend.log | grep -v 'worker_watchdog' | cut -c1-230 | tail -45; } || true
+              echo '[log] mtf fetch failures by timeframe:'; tally 'mtf_kline_fetch_failed: symbol=[A-Z0-9/]+ tf=[0-9a-z]+' 30
+              echo '[log] process starts in this log:'; { grep -E 'Application startup complete|Started server process' /tmp/backend.log | cut -c1-19 | tail -6; } || true
+              echo '[log] mtf fetch failures by minute:'; { grep -E 'mtf_kline_fetch_failed' /tmp/backend.log | cut -c1-16 | sort | uniq -c | tail -12; } || true
+              echo '[log] validator, "validated N of M selected" ticks:'; tally 'validated [0-9]+ of [0-9]+ selected' 20
+              echo '[log] dispatch-time liquidity suppressions by cohort, then symbol:'; tally 're-check failed for [A-Z0-9/]+ \([a-z0-9_]+\)' 40
               CENV_B64=$(printf '#provided\n%s\n' "$CENV" | base64 -w0)
               HENV_B64=$(printf '#provided\n%s\n' "$HENV" | base64 -w0)
               SPAWN_B64=$(printf '%s' "$SPAWN" | base64 -w0)
               ssh -i ~/.ssh/hetzner_key "$SSH_T" \
                 "cd $DIR_DEFAULTED && docker compose exec -T \
                    -e LANE_CONTAINER_STARTED=$STARTED \
+                   -e LANE_CONTAINER_CREATED=$CREATED \
+                   -e LANE_CONTAINER_RESTARTS=$RESTARTS \
                    -e LANE_CONTAINER_ENV_B64=$CENV_B64 \
                    -e LANE_HOST_ENV_B64=$HENV_B64 \
                    -e LANE_SPAWN_B64=$SPAWN_B64 \
