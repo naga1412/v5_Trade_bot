@@ -1437,6 +1437,10 @@ future failure is diagnosable without guessing.
 
 ### FU-48 — SCORING REGIME BOUNDARY at 2026-09-05T09:18:32Z (pattern_stats briefly fed live L2)
 
+> **CORRECTION, 2026-12-11.** "Live L2" here means the SHADOW worker's
+> scoring. The live dispatch lane has never used a fitted accuracy, not
+> even in this window: see FU-54.
+
 **Split any analysis spanning this timestamp.** For a 48-minute window
 on 2026-09-05, live L2 scoring on the **15m** lane used real
 `pattern_stats` accuracies instead of the flat `PRIOR_ACCURACY` 0.5 it
@@ -1885,3 +1889,74 @@ demonstrated three times that conventions do not hold here.
 **Not built. Filed with its scope**, because the next measurement to
 reuse a spot fetch will lose the same cohort without anyone noticing,
 and because the cohort it loses is the one the fleet expansion was for.
+
+## FU-54 — Layer 2's lookups miss silently, because each side spells its keys differently (open, after the 15m trial)
+
+**Filed 2026-12-11.** Three key mismatches and one job that was never wired:
+
+| # | what reads | what it finds | result |
+|---|---|---|---|
+| 1 | `_extract_patterns` read `layer_scores["L2"]` | the key is `"2"` | always empty (fixed, #507) |
+| 2 | `signal_id` joined to `inputs_hash` | unrelated ids | zero matches, ever (fixed, #507) |
+| 3 | live looks up `BTC/USDT` in `pattern_stats` | rows are `BTCUSDT` | **0 of 51 live pairs match (open)** |
+| - | `update_pattern_stats` | had no caller | never ran (fixed, #507). Wiring, not a key |
+
+All four looked healthy for the same reason: **a miss returns a neutral
+default** (`[]`, or accuracy 0.5) and nothing counts it. Normalising one
+more key fixes one instance; counting misses fixes the class.
+
+**So the live lane has used flat 0.5 weights for its whole life.** Measured
+2026-12-11: 182 symbols in `pattern_stats`, none with a slash; 219,395 rows
+in `predictions`, all with one. Fitted weights have only ever reached the
+shadow worker.
+
+**Do not fix the spelling in passing.** 24 of 51 pairs have warm 15m rows,
+so it would switch outcome-fitted weights on in live dispatch. It is a
+dispatch-path change. Not before the trial ends.
+
+## FU-55 — the host watchdog messages twice, then goes silent for as long as the fault lasts (open, after the 15m trial)
+
+**Filed 2026-12-11.** `scripts/watchdog.sh` messages when an alert is new and
+once more after four ticks (1h). After that there is no repeat at any
+interval. Two things make it worse:
+
+- **Getting worse does not re-alert.** The key is the alert's first word, so
+  96% and 98% are the same alert. Only the step from "docker disk" to
+  "DOCKER DISK" (above 95%) counts as new.
+- **The daily all-clear stops too**, because it needs zero alerts.
+
+The disk was above 80% from 2026-11-13 to 2026-12-11, about 2,470 silent
+ticks. The last two messages were 2026-12-10 17:30Z and 18:30Z; it was 98%
+when found 13 hours later, by hand. This is not the healer's 6h repeat rule.
+
+Third "detected and not said", after C3's capacity model and C3's
+warning-severity gap. Above 95% each tick also trims backups to 7 days.
+
+## FU-56 — container logs are unrotated and shipped nowhere (open, after the 15m trial)
+
+**Filed 2026-12-11.** Both stacks run `json-file` with no limits. Staging logs
+DEBUG websocket frames and reached 114 GB. Production writes about 27 MB a
+day. Promtail ships `/var/log/*.log` only, so a container's log is gone when
+the container is recreated.
+
+Fix: per-service `logging:` options (`max-size`, `max-file`) and staging's log
+level. Never the daemon config: that needs a Docker restart, and live-restore
+is off.
+
+## FU-57 — the MTF connection pool wedges until the process restarts (open, after the 15m trial)
+
+**Filed 2026-12-11.** Every multi-timeframe fetch returns PoolTimeout for hours
+or days and recovers only on a restart. The gate fails OPEN: 221 of 1,025
+cards sent 2026-11-10 to 2026-12-11 had no MTF read.
+
+- **Do not merge #629 first.** The brain cron's mistaken restart is what
+  clears the wedge.
+- A partial failure is silent in the OTHER direction: a failed timeframe votes
+  0, which lowers agreement and blocks the card. BNB read 1 of 6 timeframes at
+  2026-12-11 07:00Z.
+- **Lead, not established:** the event loop stalls 7 to 17s at each close while
+  every pair is scored. PoolTimeouts land inside that stall, and at 08:00Z 29 of
+  39 sockets dropped with a ping timeout just after it. No bar was lost.
+- The startup pre-warm fetches nothing: it runs before the market listings
+  load, and logs 180 `UnresolvedMarket` per start (30 symbols x 6). It skips no
+  symbol.
