@@ -65,6 +65,11 @@ class Settings(BaseSettings):
     # TF majority. Tunable post-launch via env var.
     MTF_MIN_AGREEMENT_1H: int = 3
     MTF_HIGHER_TF_VETO: bool = True
+    # When the MTF check could not read every timeframe AND the missing ones
+    # could change its answer, do not send the card (blocked_mtf_unread).
+    # False restores the behaviour before 2026-12-11: a total outage sends
+    # cards unchecked, and a dead timeframe counts as one that disagreed.
+    MTF_UNREAD_BLOCKS: bool = True
 
     # --- PR2: SHORT-side safety (default OFF; per-env enable) -------------
     # Spec §6.1 hard bound: default False, env var override allowed

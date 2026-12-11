@@ -13,6 +13,7 @@ from app.config import get_settings
 from app.core.execution.persistence import persist_prediction
 from app.core.gates.entry_quality import evaluate_all_gates
 from app.core.predictor import build_prediction
+from app.core.scoring.mtf_confluence import unread_timeframes
 from app.core.scoring import _pattern_stats_cache as pattern_stats_cache
 from app.core.scoring.layer8_convlstm import GhostInput
 from app.core.scoring.vol_normalization import HISTORY_SEED_BARS_1H
@@ -27,9 +28,11 @@ from app.ops.heartbeat import record_heartbeat
 from app.shadow.multi_stream import MultiStreamCandle
 from app.trading.execution.glue import (
     _parse_mtf_adx_by_tf_json,
+    _parse_mtf_directions_json,
     dispatch_if_eligible,
     vault_keys,
 )
+from app.trading.execution.mtf_unread_alert import report_unsent_card
 from app.ws.lane import SINGLETON_SYMBOL, live_lane_timeframe
 
 log = logging.getLogger(__name__)
@@ -567,6 +570,9 @@ async def _maybe_dispatch(
                     mtf_adx_by_tf=_parse_mtf_adx_by_tf_json(
                         getattr(pred, "mtf_adx_by_tf_json", None),
                     ),
+                    mtf_unread=unread_timeframes(
+                        _parse_mtf_directions_json(pred.mtf_directions_json),
+                    ),
                 )
                 gate_verdicts = evaluate_all_gates(
                     _gate_signal, _eq_settings, market_regime=_market_regime,
@@ -582,6 +588,10 @@ async def _maybe_dispatch(
                 log.error(
                     "dispatch_decision_log_failed: symbol=%s timeframe=%s -- %s",
                     pred.symbol, pred.timeframe, log_exc,
+                )
+            if result.outcome == "blocked_mtf_unread":
+                await report_unsent_card(
+                    pred.symbol, pred.final.direction, result.detail,
                 )
     except Exception as e:  # noqa: BLE001
         log.error("dispatch_if_eligible failed: %s", e)

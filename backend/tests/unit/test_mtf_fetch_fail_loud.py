@@ -1,10 +1,11 @@
-"""The MTF kline fetch fails OPEN. Make that observable, not silent.
+"""A failed MTF kline fetch must be observable, not silent.
 
-``_fetch_one_tf`` returns ``None`` on any HTTP error, and
-``compute_mtf_confluence`` turns ``None`` into a ``(0, 0.0)`` vote. So a
-symbol whose fetch always fails scores as though no higher timeframe agreed
-with it -- which is **indistinguishable from genuine disagreement** in every
-downstream consumer, including the dispatch gate's veto path.
+``_fetch_one_tf`` returns ``None`` on any HTTP error. When these tests were
+written ``compute_mtf_confluence`` turned that into a ``(0, 0.0)`` vote,
+**indistinguishable from genuine disagreement** downstream. Since 2026-12-11
+the timeframe is left out instead and can hold the card (see
+``tests/trading/execution/test_dispatcher_mtf_unread.py``); the counter and
+the severity tested here are unchanged.
 
 MEASURED ON PROD 2026-10-26, 1h predictions, per cohort:
 
@@ -16,10 +17,7 @@ and the futures_poll rate is flat across its whole existence (88.5% in
 2026-09 from its first prediction on 2026-09-03, 89.1% in 2026-10), so this
 is not drift -- it is the cohort's entire history.
 
-NO BEHAVIOUR CHANGE HERE. The return value and the fail-open contract are
-untouched; only the severity and a counter are added. Fail-open-silently is
-the defect independently of what the correct value turns out to be, which is
-why the observability ships before the routing fix is measured.
+Only the severity and the counter are tested here.
 """
 from __future__ import annotations
 
@@ -90,13 +88,13 @@ async def test_repeated_failures_accumulate_so_permanent_differs_from_transient(
 
 
 @pytest.mark.asyncio
-async def test_the_log_is_ERROR_and_names_the_fail_open_consequence(
+async def test_the_log_is_ERROR_and_names_the_consequence(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     """Severity AND content, because a WARNING nobody reads is still silent.
 
-    The message has to say that the value is now a zero-vote, otherwise a
-    reader sees a fetch error and assumes a retry covers it.
+    The message has to say what the failure costs, otherwise a reader sees a
+    fetch error and assumes a retry covers it.
     """
     http = _FailingClient()
     with caplog.at_level(logging.DEBUG, logger=mc.log.name):
@@ -112,7 +110,7 @@ async def test_the_log_is_ERROR_and_names_the_fail_open_consequence(
         "degrades a scoring input for the whole cohort, which is not a warning."
     )
     msg = recs[0].getMessage()
-    assert "FAIL-OPEN" in msg and "zero-agreement" in msg, (
+    assert "UNREAD" in msg and "hold the card" in msg, (
         f"message does not state the consequence: {msg!r}"
     )
 
@@ -170,12 +168,8 @@ async def test_a_successful_fetch_neither_counts_nor_logs() -> None:
 
 
 @pytest.mark.asyncio
-async def test_the_return_value_is_unchanged_so_behaviour_is_unchanged() -> None:
-    """None on failure, exactly as before -- this change is observability only.
-
-    If this returned anything else, the caller's (0, 0.0) vote would change
-    and an 'observability' commit would have moved live scoring.
-    """
+async def test_a_failed_fetch_returns_none() -> None:
+    """None is how the caller knows to leave the timeframe out of the vote."""
     got = await mc._fetch_one_tf(
         _FailingClient(), "PERPONLYUSDT", "1h", url=_SPOT,
         cache_get=lambda *_: None, cache_set=lambda *_: None,

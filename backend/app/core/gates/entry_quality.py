@@ -122,7 +122,7 @@ def _layer2_opposes_signal(
     return l2_dir != signal_direction and l2_conf >= min_confidence
 
 
-def _dominant_tf_adx(signal: Any) -> float | None:
+def dominant_tf_adx(signal: Any) -> float | None:
     """Look up ADX of ``signal.mtf_dominant_tf`` in ``signal.mtf_adx_by_tf``.
 
     Returns ``None`` when any of (mtf_adx_by_tf, mtf_dominant_tf, the per-TF
@@ -178,13 +178,23 @@ def _check_regime(
 def _check_adx(signal: Any, settings: Any) -> _CheckResult:
     if not getattr(settings, "ADX_GATE_ENABLED", False):
         return _CheckResult(False, False, None, "ADX_GATE_ENABLED=false")
-    adx = _dominant_tf_adx(signal)
+    adx = dominant_tf_adx(signal)
     if adx is None:
         return _CheckResult(
             True, False, None, "mtf_adx_by_tf/dominant_tf missing -- fail-open",
         )
     threshold = float(getattr(settings, "MIN_ADX_TREND_STRENGTH", 25.0))
     dominant = getattr(signal, "mtf_dominant_tf", None)
+    unread = getattr(signal, "mtf_unread", ())
+    if adx < threshold and unread and getattr(settings, "MTF_UNREAD_BLOCKS", False):
+        # The dominant timeframe is the one with the highest ADX, so one that
+        # was not read could be it. Not "weak": undecided, and the MTF gate
+        # further down the dispatch path holds the card for that.
+        return _CheckResult(
+            False, False, None,
+            f"adx={adx:.1f} < {threshold:.1f} but {', '.join(unread)} unread "
+            "-- undecided, left to the MTF gate",
+        )
     if adx < threshold:
         reason = (
             f"blocked_low_trend_strength: adx={adx:.1f} < "
