@@ -1974,6 +1974,10 @@ It does not leak, but every candle close pays for about 280 fresh TLS
 handshakes. Those may be where the `ConnectTimeout` bursts come from; that is
 not established.
 
+It may also be part of why the original wedge was so severe: a pool that never
+reuses a connection is a counter, not a pool. It is also why the laptop running
+the load test ran out of ports.
+
 ## RESTING — is the MTF gate worth its 2.5 cards a day? (the operator decides, later)
 
 **Filed 2026-12-11.** Over 31 days the gate cost about 2.5 cards a day for no
