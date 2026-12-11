@@ -1,7 +1,7 @@
 # The MTF check went dead for days, and the gate let cards through
 
 **Date:** 2026-12-11
-**Status:** proposed. This is dispatch-path code: the operator decides the merge.
+**Status:** accepted by the operator, 2026-12-11. Withhold, not label.
 
 ## What was happening
 
@@ -27,6 +27,17 @@ request on the quiet pool afterwards still timed out. With at most 20 requests
 let through at once, 282 of 282 succeeded in every round, with no dead
 connections and no added time.
 
+## Is the leak gone?
+
+The lock-up is. The bug in httpcore is not. A request cancelled part-way can
+still leak a connection, however few run at once. Two things stop that
+becoming an outage: no request waits inside the pool any more, and the first
+pool timeout replaces the client, so a full pool costs one candle's reads
+instead of everything until a restart.
+
+Do not count on the 03:30 UTC restart to clear it. It did not happen on 6, 8,
+9 or 10 December, and the check was dead for 66 hours.
+
 ## What changed
 
 1. **The cause.** At most 20 requests run at once, so none waits inside the
@@ -37,9 +48,9 @@ connections and no added time.
    follows the same rule. With all six read, nothing changes.
 3. **The alert.** A withheld card sends a Telegram message, at most one an hour.
 
-## The decision: withhold, or send with a label
+## The decision: withhold, not send with a label
 
-This withholds. Under it, none of the 221 unchecked cards would have gone out;
+Under it, none of the 221 unchecked cards would have gone out;
 they would have been tried again on each new bar. `MTF_UNREAD_BLOCKS=false`
 puts the old behaviour back.
 
