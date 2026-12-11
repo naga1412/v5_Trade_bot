@@ -8,17 +8,23 @@ hand-derived.
 """
 from __future__ import annotations
 
+import re
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
+import scripts.lane_readback as lane_readback
 from scripts.lane_readback import (
     bars_behind,
     bars_due,
+    established_to,
+    fetch_log_summary,
     flip_bar,
     known,
     lane_runs,
     lane_state,
     low_side_reading,
     off_hour_share,
+    off_hour_writers,
     parse_docker_time,
     parse_env_lines,
     percentile,
@@ -359,3 +365,94 @@ def test_a_closed_gate_cannot_CAMOUFLAGE_a_bar_that_is_too_tight() -> None:
     """
     assert low_side_reading(decisions=2700, cleared=2, baseline=20, regime=2, sent=0) == "BAR"
     assert low_side_reading(decisions=2700, cleared=2, baseline=20, regime=0, sent=2) == "BAR"
+
+
+def _kline(host: str, sym: str, tf: str, limit: int) -> str:
+    path = "fapi/v1" if host == "fapi" else "api/v3"
+    return (f"2026-12-11 06:57:40,1 INFO httpx: HTTP Request: GET https://{host}.binance.com/{path}/"
+            f'klines?symbol={sym}&interval={tf}&limit={limit} "HTTP/1.1 200 OK"')
+
+
+def test_the_interval_is_read_off_the_REQUEST_and_one_left_on_1h_shows() -> None:
+    """Per-worker evidence: the URL that left the process, not the setting.
+
+    ETH seeds 15m and SOL seeds 1h, so both intervals appear, one each. The
+    two polls are one symbol on 15m. limit=80 is the scanner and limit=3 the
+    validator: neither is a live worker, so neither may be counted.
+    """
+    got = fetch_log_summary([
+        _kline("api", "ETHUSDT", "15m", 504), _kline("api", "SOLUSDT", "1h", 504),
+        _kline("fapi", "XMRUSDT", "15m", 504),
+        _kline("fapi", "XMRUSDT", "15m", 2), _kline("fapi", "XMRUSDT", "15m", 2),
+        _kline("api", "ADAUSDT", "1h", 80), _kline("fapi", "XMRUSDT", "15m", 3),
+        "ws_keepalive: starting ETH/USDT/15m (established_top20)",
+    ])
+    assert got["seeds"] == {"spot 15m": 1, "spot 1h": 1, "futures 15m": 1}
+    assert got["polls"] == {"15m": 2}
+    assert got["poll_symbols"] == {"15m": 1}
+
+
+def test_a_SECOND_singleton_seed_is_counted_not_deduplicated() -> None:
+    """Two BTC tasks seed twice. A set would hide exactly what this is for."""
+    got = fetch_log_summary([_kline("api", "BTCUSDT", "15m", 504)] * 2)
+    assert got["singleton_seeds"] == {"spot 15m": 2}
+    assert got["seed_symbols"] == {"spot 15m": 1}
+
+
+def test_sockets_are_counted_by_REMOTE_port_and_only_when_established() -> None:
+    """9443 = 0x24E3. One worker task is one socket.
+
+    Of the five rows: two are established to :9443; one is to :443; one is
+    LOCAL :9443 (a server, not a stream); one to :9443 is TIME_WAIT (06).
+    """
+    rows = """  sl  local_address rem_address   st tx_queue
+   0: 0A00000A:C001 0B00000B:24E3 01 00000000
+   1: 0A00000A:C002 0B00000B:24E3 01 00000000
+   2: 0A00000A:C003 0B00000B:01BB 01 00000000
+   3: 0A00000A:24E3 0B00000B:C004 01 00000000
+   4: 0A00000A:C005 0B00000B:24E3 06 00000000
+"""
+    assert established_to(rows, 9443) == 2
+
+
+def test_only_an_OFF_hour_bar_is_evidence_of_a_15m_worker() -> None:
+    """A :00 bar is what a 1h subscription writes too, so it proves nothing.
+
+    BTC belongs to the singleton even though its cohort tag says
+    established_top20 -- counted under keepalive it would hide a singleton
+    still on 1h behind 40 healthy symbols.
+    """
+    at = lambda m: datetime(2026, 12, 11, 7, m, tzinfo=timezone.utc)  # noqa: E731
+    got = off_hour_writers([
+        ("ETH/USDT", "established_top20", at(15)), ("SOL/USDT", "liquidity_added_spot", at(0)),
+        ("XMR/USDT", "futures_poll", at(30)), ("BTC/USDT", "established_top20", at(45)),
+    ])
+    assert got == {"keepalive": {"ETH/USDT"}, "futures_poll": {"XMR/USDT"},
+                   "BTC singleton": {"BTC/USDT"}}
+
+
+def test_no_query_leaves_asyncpg_to_guess_a_parameter_from_an_interval() -> None:
+    """`:f - interval '12 hours'` makes asyncpg type :f AS an interval, and
+    Postgres then refuses `timestamptz >= interval`. The first read after the
+    flip died on exactly this: the query only ran once the lane had flipped.
+    """
+    src = Path(lane_readback.__file__).read_text(encoding="utf-8")
+    assert re.findall(r":\w+\s*[-+]\s*interval", src) == []
+
+
+def test_every_query_runs_in_EVERY_lane_state() -> None:
+    """A query guarded by the lane state is first executed on the day it is
+    needed. No execute() may sit under an `if flip_at` / `if revert_at`.
+    """
+    src = Path(lane_readback.__file__).read_text(encoding="utf-8").splitlines()
+    guarded: list[str] = []
+    for i, line in enumerate(src):
+        m = re.match(r"( *)if (flip_at|revert_at) is not None:", line)
+        if not m:
+            continue
+        for body in src[i + 1:]:
+            if body.strip() and len(body) - len(body.lstrip()) <= len(m[1]):
+                break
+            if ".execute(" in body:
+                guarded.append(f"line {i + 1}: {line.strip()}")
+    assert guarded == []

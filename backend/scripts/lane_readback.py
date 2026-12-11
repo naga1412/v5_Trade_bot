@@ -115,6 +115,22 @@ CHILD_START = re.compile(
 SUPERVISOR_START = re.compile(
     r"\b(?P<site>ws_keepalive|futures_poll): starting \(tf=(?P<tf>\w+)"
 )
+# httpx's own line for a klines request, i.e. the interval ACTUALLY asked
+# of the exchange: "... GET https://api.binance.com/api/v3/klines?
+# symbol=ETHUSDT&interval=15m&limit=504 ...".
+KLINE_FETCH = re.compile(
+    r"GET https://(?P<host>f?api)\.binance\.com/\S*?klines\?"
+    r"symbol=(?P<sym>[A-Z0-9]+)&interval=(?P<tf>\d+[mhdw])&limit=(?P<limit>\d+)"
+)
+# A worker seeds its history ONCE when it starts, with this limit. The
+# shadow worker seeds its own symbols with the same limit on 1h AND 15m, so
+# a spot count is live + shadow and is read against the shadow's symbols.
+SEED_LIMIT = "504"
+# futures_poll's per-minute poll. Nothing else on fapi uses limit=2.
+POLL_LIMIT = "2"
+# Live spot workers and the two shadow streams each hold ONE websocket here.
+STREAM_PORT = 9443
+SHADOW_STREAMS = 2
 
 
 def percentile(values: list[float], q: float) -> float | None:
@@ -187,6 +203,78 @@ def spawn_log_summary(lines: Iterable[str]) -> dict[str, dict[str, object]]:
         }
         for s in SITES
     }
+
+
+def fetch_log_summary(lines: Iterable[str]) -> dict[str, object]:
+    """The bar intervals the workers really REQUESTED, from httpx's log.
+
+    This is behaviour, not configuration: the interval is read out of the
+    URL that left the process. Seeds are one per worker start; polls are
+    futures_poll's.
+    """
+    seeds: dict[str, int] = {}
+    seeded: dict[str, set[str]] = {}
+    polls: dict[str, int] = {}
+    polled: dict[str, set[str]] = {}
+    singleton: dict[str, int] = {}
+    for line in lines:
+        m = KLINE_FETCH.search(line)
+        if not m:
+            continue
+        market = "futures" if m["host"] == "fapi" else "spot"
+        if m["limit"] == SEED_LIMIT:
+            key = f"{market} {m['tf']}"
+            seeds[key] = seeds.get(key, 0) + 1
+            seeded.setdefault(key, set()).add(m["sym"])
+            if m["sym"] == SINGLETON.replace("/", ""):
+                singleton[key] = singleton.get(key, 0) + 1
+        elif m["limit"] == POLL_LIMIT and market == "futures":
+            polls[m["tf"]] = polls.get(m["tf"], 0) + 1
+            polled.setdefault(m["tf"], set()).add(m["sym"])
+    return {
+        "seeds": seeds,
+        "seed_symbols": {k: len(v) for k, v in seeded.items()},
+        "singleton_seeds": singleton,
+        "polls": polls,
+        "poll_symbols": {k: len(v) for k, v in polled.items()},
+    }
+
+
+def established_to(proc_net_tcp: str, port: int) -> int:
+    """ESTABLISHED sockets whose REMOTE port is `port`, from /proc/net/tcp.
+
+    One live spot worker is one websocket, so this counts the worker tasks
+    inside the process without asking the process: a second BTC task is a
+    second socket even though dedup would hide everything it dispatches.
+    """
+    n = 0
+    for line in proc_net_tcp.splitlines():
+        f = line.split()
+        # sl local_address rem_address st ...; state 01 = ESTABLISHED
+        if len(f) > 3 and f[3] == "01" and ":" in f[2] and int(f[2].split(":")[1], 16) == port:
+            n += 1
+    return n
+
+
+def worker_of(symbol: str, source: str) -> str:
+    """Which spawn site writes this (symbol, cohort)'s predictions."""
+    if symbol == SINGLETON:
+        return "BTC singleton"
+    return "futures_poll" if source == "futures_poll" else "keepalive"
+
+
+def off_hour_writers(rows: Iterable[tuple[str, str, datetime]]) -> dict[str, set[str]]:
+    """Which symbols each worker wrote OFF-hour bars for.
+
+    `rows` is (symbol, symbol_source, bar open). The bar open is the
+    exchange's own kline open time, so one at :15/:30/:45 cannot have come
+    from a 1h subscription, whatever any setting says.
+    """
+    out: dict[str, set[str]] = {}
+    for symbol, source, opened in rows:
+        if opened.minute != 0:
+            out.setdefault(worker_of(symbol, source), set()).add(symbol)
+    return out
 
 
 def spawn_attests(summary: dict | None, site: str) -> tuple[bool | None, str]:
@@ -446,6 +534,18 @@ async def main() -> int:
     print("[0] DOCKER, read on the host by the workflow (env_file: .env -> container env at CREATE)")
     print(f"    container started  {started_at} "
           f"({'not provided -- run via the ops-debug workflow' if started_at is None else _age(now, started_at)})")
+    created_at = parse_docker_time(os.environ.get("LANE_CONTAINER_CREATED"))
+    if created_at is not None and started_at is not None:
+        print(f"    container created  {created_at}; restarts {os.environ.get('LANE_CONTAINER_RESTARTS', 'n/a')}")
+        if (started_at - created_at).total_seconds() > 120:
+            print("    !! STARTED long after CREATED: the process restarted without being recreated, so "
+                  "the trial clock (created) and the warm-up clock (started) differ")
+        a = created_at
+        print(f"    TRIAL ANCHOR = container created. now = T+{(now - a).total_seconds() / 3600:.2f}h; "
+              + "  ".join(f"T+{h:g}h {(a + timedelta(hours=h)).strftime('%m-%dT%H:%M:%SZ')}"
+                          for h in (0.5, 6, 12, 24, 72)))
+        print(f"    thin_orderbook can first fire ~{(started_at + timedelta(hours=60)).strftime('%m-%dT%H:%M')}Z "
+              "(60h of process uptime: 744 bars needed, 504 seeded; any restart resets it)")
     lane_keys = ("LIVE_LANE_TIMEFRAME", "MIN_ENTRY_SCORE_LONG", "MIN_ENTRY_SCORE_SHORT")
     for key in lane_keys:
         h = "not provided" if host_env is None else host_env.get(key, "(unset -> code default)")
@@ -555,12 +655,16 @@ async def main() -> int:
         btc_read = None if not btc_tfs else "+".join(btc_tfs)
         print(f"    {SINGLETON} rows whose bar closed after {change_ref.isoformat(timespec='minutes')}: "
               f"timeframes {btc_tfs or 'none yet'}")
-        stale_1h = (0, 0)
+        # Every query below runs in EVERY lane state, against a stand-in
+        # time when its own does not exist yet. The ones that were guarded
+        # by the state had never run against Postgres until the flip
+        # happened, and one of them crashed on its first run.
+        flip_ref, revert_ref = flip_at or now, revert_at or now
+        stale_1h = tuple((await s.execute(sa.text(
+            "SELECT count(*), count(DISTINCT symbol) FROM predictions "
+            "WHERE timeframe = :b AND ts > :t"
+        ), {"b": BASE_LANE, "t": flip_ref + timedelta(hours=1)})).one())
         if flip_at is not None:
-            stale_1h = tuple((await s.execute(sa.text(
-                "SELECT count(*), count(DISTINCT symbol) FROM predictions "
-                "WHERE timeframe = :b AND ts > :t"
-            ), {"b": BASE_LANE, "t": flip_at + timedelta(hours=1)})).one())
             print(f"    FLIP: current run's first {LANE} bar open {flip_at} "
                   f"({(now - flip_at).total_seconds() / 3600:.1f}h ago)")
             print(f"    {BASE_LANE} rows written more than 1h after the flip: {stale_1h[0]} rows, "
@@ -616,13 +720,12 @@ async def main() -> int:
         ))).all()
         print(f"    C3 findings, last 24h: {[(r[0], r[1]) for r in c3_findings] or 'none'}  "
               f"(beside {independent} expected pairs)")
-        c3_crit_since_flip = 0
+        c3_crit_since_flip = (await s.execute(sa.text(
+            "SELECT count(*) FROM healer_findings "
+            "WHERE detector_name = 'per_symbol_prediction_freshness' "
+            "AND severity = 'critical' AND detected_at >= :f"
+        ), {"f": flip_ref})).scalar_one()
         if flip_at is not None:
-            c3_crit_since_flip = (await s.execute(sa.text(
-                "SELECT count(*) FROM healer_findings "
-                "WHERE detector_name = 'per_symbol_prediction_freshness' "
-                "AND severity = 'critical' AND detected_at >= :f"
-            ), {"f": flip_at})).scalar_one()
             print(f"    C3 CRITICAL findings since the flip: {c3_crit_since_flip}")
 
         # [5] the singleton, exactly once -----------------------------------
@@ -664,24 +767,23 @@ async def main() -> int:
             print(f"    {site} start log: {attest[site][1]}")
 
         # [7]/[8] inputs, by state -------------------------------------------
-        sends: list = []
-        others: list = []
-        carry = 0
-        if flip_at is not None:
-            sends = (await s.execute(sa.text(
-                "SELECT created_at, ts FROM dispatch_decisions "
-                "WHERE timeframe = :tf AND outcome = 'sent_telegram' AND created_at >= :f "
-                "ORDER BY created_at"
-            ), {"tf": LANE, "f": flip_at})).all()
-            others = (await s.execute(sa.text(
-                "SELECT outcome, count(*) FROM dispatch_decisions "
-                "WHERE timeframe = :tf AND created_at >= :f GROUP BY outcome ORDER BY 2 DESC"
-            ), {"tf": LANE, "f": flip_at})).all()
-            carry = (await s.execute(sa.text(
-                "SELECT count(*) FROM dispatch_decisions WHERE timeframe = :o "
-                "AND outcome = 'sent_telegram' AND created_at >= :f - interval '12 hours' "
-                "AND created_at < :f"
-            ), {"o": BASE_LANE, "f": flip_at})).scalar_one()
+        sends = (await s.execute(sa.text(
+            "SELECT created_at, ts FROM dispatch_decisions "
+            "WHERE timeframe = :tf AND outcome = 'sent_telegram' AND created_at >= :f "
+            "ORDER BY created_at"
+        ), {"tf": LANE, "f": flip_ref})).all()
+        others = (await s.execute(sa.text(
+            "SELECT outcome, count(*) FROM dispatch_decisions "
+            "WHERE timeframe = :tf AND created_at >= :f GROUP BY outcome ORDER BY 2 DESC"
+        ), {"tf": LANE, "f": flip_ref})).all()
+        # CAST, or asyncpg infers the parameter's type from `- interval`
+        # and refuses: "timestamp with time zone >= interval".
+        carry = (await s.execute(sa.text(
+            "SELECT count(*) FROM dispatch_decisions WHERE timeframe = :o "
+            "AND outcome = 'sent_telegram' "
+            "AND created_at >= CAST(:f AS timestamptz) - interval '12 hours' "
+            "AND created_at < CAST(:f AS timestamptz)"
+        ), {"o": BASE_LANE, "f": flip_ref})).scalar_one()
         newest = {r[0]: r[1] for r in (await s.execute(sa.text(
             "SELECT symbol, max(ts) FROM predictions WHERE timeframe = :tf "
             "AND ts > now() - interval '3 days' GROUP BY symbol"
@@ -748,20 +850,45 @@ async def main() -> int:
             "FROM predictions WHERE timeframe = :tf AND ts >= :a AND ts < :b"
         ), {"tf": target, "a": low_from, "b": low_to, "m": raw_bar})).one()
         rv: dict[str, object] = {}
-        if revert_at is not None:
-            rv["rows_1h"] = tuple((await s.execute(sa.text(
-                "SELECT count(*), count(DISTINCT symbol) FROM predictions "
-                "WHERE timeframe = :b AND ts >= :r"
-            ), {"b": BASE_LANE, "r": revert_at - timedelta(seconds=BASE_LANE_SECONDS)})).one())
-            rv["sent_1h"] = (await s.execute(sa.text(
-                "SELECT count(*) FROM dispatch_decisions WHERE timeframe = :b "
-                "AND outcome = 'sent_telegram' AND created_at >= :r"
-            ), {"b": BASE_LANE, "r": revert_at})).scalar_one()
-            rv["suppressors_15m"] = (await s.execute(sa.text(
-                "SELECT count(*) FROM dispatch_decisions WHERE timeframe = :tf "
-                "AND outcome = 'sent_telegram' AND created_at >= :r - interval '12 hours' "
-                "AND created_at < :r"
-            ), {"tf": LANE, "r": revert_at})).scalar_one()
+        rv["rows_1h"] = tuple((await s.execute(sa.text(
+            "SELECT count(*), count(DISTINCT symbol) FROM predictions "
+            "WHERE timeframe = :b AND ts >= :r"
+        ), {"b": BASE_LANE, "r": revert_ref - timedelta(seconds=BASE_LANE_SECONDS)})).one())
+        rv["sent_1h"] = (await s.execute(sa.text(
+            "SELECT count(*) FROM dispatch_decisions WHERE timeframe = :b "
+            "AND outcome = 'sent_telegram' AND created_at >= :r"
+        ), {"b": BASE_LANE, "r": revert_ref})).scalar_one()
+        rv["suppressors_15m"] = (await s.execute(sa.text(
+            "SELECT count(*) FROM dispatch_decisions WHERE timeframe = :tf "
+            "AND outcome = 'sent_telegram' "
+            "AND created_at >= CAST(:r AS timestamptz) - interval '12 hours' "
+            "AND created_at < CAST(:r AS timestamptz)"
+        ), {"tf": LANE, "r": revert_ref})).scalar_one()
+        # [11] behaviour, per worker
+        worker_rows = (await s.execute(sa.text(
+            # predictions has no created_at: a bar that CLOSED after the
+            # container started was written by this container.
+            "SELECT symbol, symbol_source, ts, timeframe FROM predictions "
+            "WHERE ts >= CAST(:t AS timestamptz) - interval '1 day' "
+            "AND ts + CASE timeframe WHEN '15m' THEN interval '15 minutes' "
+            "WHEN '1h' THEN interval '1 hour' ELSE interval '0' END > CAST(:t AS timestamptz)"
+        ), {"t": started_at or now - timedelta(hours=2)})).all()
+        newest_1h = {r[0]: r[1] for r in (await s.execute(sa.text(
+            "SELECT symbol, max(ts) FROM predictions WHERE timeframe = :b "
+            "AND ts > now() - interval '3 days' GROUP BY symbol"
+        ), {"b": BASE_LANE})).all()}
+        shadow_universe = (await s.execute(sa.text(
+            "SELECT count(DISTINCT symbol) FROM asset_universe "
+            "WHERE snapshot_at = (SELECT max(snapshot_at) FROM asset_universe)"
+        ))).scalar_one()
+        if started_at is not None:
+            boot_decisions = (await s.execute(sa.text(
+                "SELECT ts, outcome, extract(epoch FROM created_at - ts) - :bar AS late "
+                "FROM dispatch_decisions WHERE timeframe = :tf AND created_at >= :t "
+                "ORDER BY created_at"
+            ), {"tf": target, "bar": bar_s, "t": started_at})).all()
+        else:
+            boot_decisions = []
 
     # [6] per site, never aggregated -------------------------------------------
     print()
@@ -931,6 +1058,54 @@ async def main() -> int:
             verdicts.append(f"LOW SIDE: 0 cards in hours 12-24, but {low.cleared} (symbol, direction) cleared "
                             f"the bar ({low_cls}) -> a gate stopped them, not the bar")
 
+    # [11] what each worker actually DOES --------------------------------------
+    fetches = (spawn or {}).get("fetches") or {}
+    print()
+    print("[11] PER WORKER, BEHAVIOUR since the container started -- no setting is read here")
+    off = off_hour_writers((r.symbol, r.symbol_source, r.ts) for r in worker_rows)
+    for worker, want in (("keepalive", ka_expected), ("futures_poll", len(fut_pairs)), ("BTC singleton", 1)):
+        mine = [r for r in worker_rows if worker_of(r.symbol, r.symbol_source) == worker]
+        tfs: dict[str, int] = {}
+        for r in mine:
+            tfs[r.timeframe] = tfs.get(r.timeframe, 0) + 1
+        got = off.get(worker, set())
+        print(f"    {worker:14s} wrote bars opening at :15/:30/:45 for {len(got)} of {want} symbols; "
+              f"rows by timeframe {tfs or 'none yet'}; newest bar open "
+              f"{max((r.ts for r in mine), default=None)}")
+    per_bar: dict[datetime, list] = {}
+    for r in worker_rows:
+        if r.symbol == SINGLETON:
+            per_bar.setdefault(r.ts, []).append(r.timeframe)
+    print(f"    {SINGLETON} rows per bar-open (no unique key, nothing de-duplicates before the insert): "
+          + (", ".join(f"{t.strftime('%H:%M')}x{len(v)}{'' if v == [LANE] else str(v)}"
+                       for t, v in sorted(per_bar.items())[-12:]) or "none yet"))
+    print(f"    log, futures_poll's own polls by interval: {fetches.get('polls')} "
+          f"symbols {fetches.get('poll_symbols')}")
+    print(f"    log, startup seeds by market+interval: {fetches.get('seeds')} symbols "
+          f"{fetches.get('seed_symbols')}; {SINGLETON} {fetches.get('singleton_seeds')} "
+          f"(spot = live workers + the shadow worker's own symbols, asset_universe {shadow_universe})")
+    try:
+        socks = sum(established_to(Path(f).read_text(), STREAM_PORT)
+                    for f in ("/proc/net/tcp", "/proc/net/tcp6"))
+        want_socks = (ka_children or 0) + 1 + SHADOW_STREAMS
+        print(f"    open websockets to the exchange stream: {socks}; expected {want_socks} = keepalive "
+              f"{ka_children} + {SINGLETON} 1 + shadow {SHADOW_STREAMS} (one worker task holds one socket)")
+    except OSError as exc:
+        print(f"    open websockets: CANNOT READ ({exc})")
+    old = [p for p in behind if newest_1h.get(p) is None
+           or (now - newest_1h[p]).total_seconds() > 2 * BASE_LANE_SECONDS + WRITE_SLACK_SECONDS]
+    print(f"    healer: a C3 still watching {BASE_LANE} would call {len(old)} of {len(behind)} pairs stale "
+          f"right now; the running C3 says {'it has not evaluated yet' if c3_flagged is None else c3_flagged}")
+    by_close: dict[datetime, list[float]] = {}
+    outs: dict[str, int] = {}
+    for r in boot_decisions:
+        by_close.setdefault(r.ts, []).append(float(r.late))
+        outs[r.outcome] = outs.get(r.outcome, 0) + 1
+    print(f"    decisions since the container started: {outs or 'none yet'}")
+    for t, v in sorted(by_close.items())[-6:]:
+        print(f"      close {(t + timedelta(seconds=bar_s)).strftime('%m-%d %H:%M')}Z  n={len(v)}  "
+              f"first {min(v):.0f}s  median {percentile(v, 0.5):.0f}s  last {max(v):.0f}s")
+
     # Every site that reported, except the two DECLARED/CREATED env reads
     # ([0] compares those against each other). A site that has not
     # reported yet (None) is not counted as wrong -- STOPPED and the
@@ -958,6 +1133,7 @@ async def main() -> int:
 
 if __name__ == "__main__":
     if "--spawn-log" in sys.argv:
-        print(json.dumps(spawn_log_summary(sys.stdin)))
+        log_lines = sys.stdin.readlines()
+        print(json.dumps({**spawn_log_summary(log_lines), "fetches": fetch_log_summary(log_lines)}))
         raise SystemExit(0)
     raise SystemExit(asyncio.run(main()))

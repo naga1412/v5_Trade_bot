@@ -1222,6 +1222,22 @@ jobs:
               KEYS='^(LIVE_LANE_TIMEFRAME|MIN_ENTRY_SCORE_LONG|MIN_ENTRY_SCORE_SHORT)='
               STARTED=$(ssh -i ~/.ssh/hetzner_key "$SSH_T" \
                 "docker inspect tr-backend --format '{{.State.StartedAt}}'")
+              CREATED=$(ssh -i ~/.ssh/hetzner_key "$SSH_T" \
+                "docker inspect tr-backend --format '{{.Created}}'")
+              RESTARTS=$(ssh -i ~/.ssh/hetzner_key "$SSH_T" \
+                "docker inspect tr-backend --format '{{.RestartCount}}'")
+              # What could end the container on its own, read-only: the
+              # other containers' start times, a held reboot and whether
+              # unattended-upgrades would take it, and the nightly brain
+              # cron (it restarts the backend if it activates a candidate).
+              ssh -i ~/.ssh/hetzner_key "$SSH_T" \
+                "echo '[host] containers:'; docker ps --format '{{.Names}}' | xargs docker inspect --format '  {{.Name}} status={{.State.Status}} restarts={{.RestartCount}} started={{.State.StartedAt}}'; \
+                 echo '[host] uptime:' \$(uptime -s); \
+                 echo '[host] reboot-required:' \$(test -f /var/run/reboot-required && echo yes || echo no) \$(cat /var/run/reboot-required.pkgs 2>/dev/null | sort -u | tr '\n' ' '); \
+                 echo '[host] unattended-upgrades:'; apt-config dump 2>/dev/null | grep -iE 'Unattended-Upgrade::(Automatic-Reboot|Remove|Package-Blacklist)|APT::Periodic::Unattended' ; \
+                 echo '[host] apt timers:'; systemctl list-timers apt-daily-upgrade.timer --no-pager 2>/dev/null | head -2; \
+                 echo '[host] scheduled shutdown:' \$(cat /run/systemd/shutdown/scheduled 2>/dev/null | tr '\n' ' '); \
+                 echo '[host] crontab:'; crontab -l 2>/dev/null | grep -vE '^ *(#|$)' | cut -c1-120" || true
               CENV=$(ssh -i ~/.ssh/hetzner_key "$SSH_T" \
                 "docker inspect tr-backend --format '{{range .Config.Env}}{{println .}}{{end}}' | grep -E '$KEYS' || true")
               HENV=$(ssh -i ~/.ssh/hetzner_key "$SSH_T" \
@@ -1235,6 +1251,8 @@ jobs:
               ssh -i ~/.ssh/hetzner_key "$SSH_T" \
                 "cd $DIR_DEFAULTED && docker compose exec -T \
                    -e LANE_CONTAINER_STARTED=$STARTED \
+                   -e LANE_CONTAINER_CREATED=$CREATED \
+                   -e LANE_CONTAINER_RESTARTS=$RESTARTS \
                    -e LANE_CONTAINER_ENV_B64=$CENV_B64 \
                    -e LANE_HOST_ENV_B64=$HENV_B64 \
                    -e LANE_SPAWN_B64=$SPAWN_B64 \
