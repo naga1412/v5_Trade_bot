@@ -187,9 +187,10 @@ def _check_adx(signal: Any, settings: Any) -> _CheckResult:
     dominant = getattr(signal, "mtf_dominant_tf", None)
     unread = getattr(signal, "mtf_unread", ())
     if adx < threshold and unread and getattr(settings, "MTF_UNREAD_BLOCKS", False):
-        # The dominant timeframe is the one with the highest ADX, so one that
-        # was not read could be it. Not "weak": undecided, and the MTF gate
-        # further down the dispatch path holds the card for that.
+        # The dominant timeframe is the one with the highest ADX among those
+        # that voted, so one that was not read could be it. Not "weak":
+        # undecided, and the MTF gate further down the dispatch path holds
+        # the card for that.
         return _CheckResult(
             False, False, None,
             f"adx={adx:.1f} < {threshold:.1f} but {', '.join(unread)} unread "

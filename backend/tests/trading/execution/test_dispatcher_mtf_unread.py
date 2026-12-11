@@ -23,7 +23,12 @@ import pytest
 
 from app.config import Settings
 from app.core.gates.entry_quality import evaluate_all_gates, open_position_gate
-from app.core.scoring.mtf_confluence import TIMEFRAMES, unread_timeframes
+from app.core.scoring.mtf_confluence import (
+    TIMEFRAMES,
+    _compute_agreement_and_dominant,
+    unread_timeframes,
+)
+from app.core.scoring.types import Direction
 from app.trading.execution.dispatcher import SignalProposal, _apply_mtf_gate
 
 HELD = "blocked_mtf_unread"
@@ -207,6 +212,48 @@ def test_weak_trend_with_a_timeframe_unread_is_held_not_called_weak() -> None:
     assert open_position_gate(p, s).allow is True, "left to the MTF gate"
     r = _apply_mtf_gate(p, s)
     assert r is not None and r.outcome == HELD and "trend strength" in r.detail
+
+
+@pytest.mark.parametrize("direction", ["LONG", "SHORT"])
+def test_an_unread_timeframe_is_neither_a_weak_trend_nor_a_strong_one(
+    direction: str,
+) -> None:
+    """The exhaustive property again, through both gates with the ADX gate on.
+
+    Each timeframe is no-vote, weak trend with the card, strong trend with
+    it, or strong trend against it. Both errors would fail this: counting an
+    unread timeframe as weak (a card lost) or as strong (a card sent).
+    """
+    s = _settings(adx=True)
+    sign = 1 if direction == "LONG" else -1
+    states = ((0, 10.0), (sign, 22.0), (sign, 30.0), (-sign, 30.0))
+
+    def decide(read: dict[str, tuple[int, float]]) -> str:
+        _, dominant = _compute_agreement_and_dominant(Direction(direction), read)
+        p = _proposal(
+            {tf: v for tf, (v, _) in read.items()} or None, direction,
+            mtf_adx_by_tf={tf: a for tf, (_, a) in read.items()} or None,
+            mtf_dominant_tf=dominant,
+        )
+        if not open_position_gate(p, s).allow:
+            return "blocked"
+        return {"pass": "sent", HELD: "held"}.get(_outcome(p, s), "blocked")
+
+    partial_reads = [
+        read for n in range(6) for read in itertools.combinations(range(6), n)
+    ]
+    possible: dict[tuple[Any, Any], set[str]] = {}
+    for full in itertools.product(states, repeat=6):
+        answer = decide(dict(zip(TIMEFRAMES, full)))
+        for read in partial_reads:
+            seen = tuple(full[i] for i in read)
+            possible.setdefault((read, seen), set()).add(answer)
+
+    assert set().union(*possible.values()) == {"sent", "blocked"}
+    for (read, seen), answers in possible.items():
+        got = decide({TIMEFRAMES[i]: x for i, x in zip(read, seen)})
+        expected = answers.pop() if len(answers) == 1 else "held"
+        assert got == expected, (read, seen, got)
 
 
 def test_strong_trend_stands_whatever_is_unread() -> None:
