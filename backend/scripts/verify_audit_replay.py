@@ -26,8 +26,8 @@ import json
 import os
 import pathlib
 import sys
-from collections import Counter, defaultdict
-from collections.abc import Iterator
+from collections import Counter, defaultdict, deque
+from collections.abc import Iterable, Iterator
 from typing import Any
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
@@ -37,13 +37,15 @@ from app.db.audit import GENESIS_HASH, HASH_PAYLOAD_COLUMNS  # noqa: E402
 LAYER = ("direction", "strength", "confidence", "notes")
 EXTRAS = (
     "traps_fired", "static_score", "brain_adjust", "trap_factor",
-    "news_multiplier", "direction_penalty", "final", "tier",
+    "news_multiplier", "direction_penalty", "final", "tier", "features",
 )
+FEATURES = ("ls_account_ratio", "taker_buy_sell_ratio", "oi_4h_delta", "oi_24h_delta")
 TRAP = ("trap_id", "severity", "side", "reason", "evidence")
 GHOST = (
     "ghost_open", "ghost_high", "ghost_low", "ghost_close", "ghost_p5_low",
     "ghost_p95_high", "ghost_uncertainty", "model_checkpoint_id",
 )
+RELINKED = {"predictions": 8000, "shadow_trades": 600}
 JSON_COLUMNS = {
     "predictions": ("layer_scores",),
     "shadow_trades": ("layer_scores",),
@@ -95,6 +97,8 @@ def as_written(
                 f["evidence"] = in_order(ev, (orders.get(frozenset(ev)) or [()])[0])
             traps.append(f)
         rest["traps_fired"] = traps
+    if isinstance(rest.get("features"), dict):
+        rest["features"] = in_order(rest["features"], FEATURES)
     out.update(rest)
     return out
 
@@ -183,11 +187,18 @@ def candidates(
 def reproduces(
     table: str, row: dict[str, Any],
     orders: dict[frozenset[str], list[tuple[str, ...]]], tries: int | None = None,
+    earlier: Iterable[str] = (),
 ) -> str | None:
     """How the row's stored hash was reproduced, or None if it was not."""
     for how, payload in itertools.islice(candidates(table, row, orders), tries):
         if row_hash(row["prev_hash"], payload) == row["row_hash"]:
             return how
+        # Until 22 May 2026 rows written at the same moment took the same
+        # prev_hash. The links were repaired then, the hashes left as they were.
+        if row["id"] <= RELINKED.get(table, 0):
+            for prev in earlier:
+                if row_hash(prev, payload) == row["row_hash"]:
+                    return how + ", link repaired in May"
     return None
 
 
@@ -204,6 +215,7 @@ async def check_table(conn: Any, table: str, orders: Any, limit: int | None) -> 
     where = f"WHERE id > (SELECT max(id) FROM {table}) - {limit}" if limit else ""
     prev = None if limit else GENESIS_HASH
     n, links, how = 0, 0, Counter()
+    earlier: deque[str] = deque([GENESIS_HASH], maxlen=100)
     bad: list[int] = []
     samples: list[dict[str, Any]] = []
     months: dict[str, list[int]] = defaultdict(lambda: [0, 0])
@@ -221,7 +233,8 @@ async def check_table(conn: Any, table: str, orders: Any, limit: int | None) -> 
             print(f"  BROKEN LINK before id {row['id']}")
         prev = row["row_hash"]
         # Once many rows fail, the recipe is wrong: stop trying the slow forms.
-        ok = reproduces(table, row, orders, 3 if len(bad) > 300 else None)
+        ok = reproduces(table, row, orders, 3 if len(bad) > 300 else None, earlier)
+        earlier.append(row["row_hash"])
         month = str(row.get(stamp) or row.get("opened_at"))[:7]
         months[month][0] += 1
         if ok:
