@@ -1,378 +1,264 @@
-"""Replay-identity verification for all 7 hash-chained tables.
+"""Can the stored records be trusted? Re-derive every row's hash and say.
 
-SELF-CONTAINED: defines the whitelist + hash function inline so the
-script can run against any deployed prod container (no dependency on
-the new audit.py refactor being deployed).
+READ-ONLY. For every row of every hash-chained table:
 
-Runs against the live Postgres instance (DATABASE_URL env var). For each
-table in HASH_PAYLOAD_COLUMNS:
+1. LINK: does its prev_hash equal the row_hash of the row before it, with the
+   first row starting from the genesis hash? A deleted, inserted or reordered
+   row breaks this.
+2. CONTENT: does its content, as stored today, still produce its row_hash? A
+   changed value breaks this.
 
-  1. Discover column types via information_schema (note JSONB columns).
-  2. Read last min(100, row_count) rows in id order.
-  3. For each row, try 3 hash strategies — JSONB-as-text, asyncpg-
-     decoded-then-redumped, raw-asyncpg-decoded — and report which
-     (if any) matches the stored row_hash.
-  4. Print match/mismatch counts per table; exit 1 on any mismatch.
+The nightly verifier (app.db.audit_verify) does the same but hashes JSON
+columns as Postgres gives them back, and Postgres does not keep the text it was
+given: it reorders the keys. So it calls every row with a JSON column broken.
+This puts the keys back in the order the writer used. SHA-256 settles it: if
+the hash comes out right the content is what was written.
 
-Designed to run via ops-debug.yml probe — base64-encoded into the YAML
-and piped to `python -` inside the backend container.
+    python verify_audit_replay.py [rows per table, newest first; default all]
 """
-
 from __future__ import annotations
 
+import ast
 import asyncio
 import hashlib
+import itertools
 import json
 import os
+import pathlib
 import sys
+from collections import Counter, defaultdict
+from collections.abc import Iterator
 from typing import Any
 
-import sqlalchemy as sa
-from sqlalchemy.ext.asyncio import create_async_engine
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 
+from app.db.audit import GENESIS_HASH, HASH_PAYLOAD_COLUMNS  # noqa: E402
 
-GENESIS_HASH: str = "0" * 64
-
-# Inlined from feat/pr1-record-only-foundation backend/app/db/audit.py.
-# Keep in sync if the whitelist changes there.
-HASH_PAYLOAD_COLUMNS: dict[str, frozenset[str]] = {
-    "predictions": frozenset({
-        "user_id", "symbol", "timeframe", "ts", "layer_scores",
-        "final_score", "direction", "confidence", "inputs_hash",
-        "model_version", "cold_start",
-        "ghost_open", "ghost_high", "ghost_low", "ghost_close",
-        "ghost_p5_low", "ghost_p95_high", "ghost_uncertainty",
-        "model_checkpoint_id",
-    }),
-    "shadow_trades": frozenset({
-        "user_id", "symbol", "timeframe", "direction",
-        "entry_price", "stop_loss", "take_profit",
-        "position_size_usdt", "entry_score", "entry_confidence",
-        "layer_scores", "entry_atr",
-        "exit_price", "exit_reason", "pnl_pct", "pnl_usdt",
-        "bars_held", "opened_at", "closed_at", "inputs_hash",
-        "model_version", "signal_id",
-    }),
-    "live_trades": frozenset({
-        "user_id", "symbol", "direction",
-        "margin_usdt", "leverage", "position_value_usdt",
-        "entry_price", "stop_loss", "take_profit",
-        "binance_order_id", "opened_at",
-        "mode_at_open", "approved_via", "reasoning", "inputs_hash",
-    }),
-    "paper_trades": frozenset({
-        "symbol", "direction",
-        "entry_price", "exit_price", "stop_loss", "take_profit",
-        "position_size", "opened_at", "closed_at",
-        "pnl_pct", "max_drawdown_during", "bars_held",
-        "exit_reason", "reasoning", "model_version",
-    }),
-    "brain_decisions": frozenset({
-        "ts", "symbol", "checkpoint_id", "observation",
-        "action", "action_logits", "value_estimate", "smoothed_action",
-    }),
-    "tax_events": frozenset({
-        "trade_id", "user_id", "symbol", "direction", "quantity",
-        "entry_price", "exit_price", "entry_value_inr", "exit_value_inr",
-        "realized_pnl_inr", "tds_owed_inr", "fee_paid_inr",
-        "leverage", "exchange", "fy_year", "closed_at", "fifo_match_id",
-    }),
-    "mode_change_log": frozenset({
-        "user_id", "old_mode", "new_mode", "triggered_by",
-        "reason", "gate_snapshot", "changed_at",
-    }),
+LAYER = ("direction", "strength", "confidence", "notes")
+EXTRAS = (
+    "traps_fired", "static_score", "brain_adjust", "trap_factor",
+    "news_multiplier", "direction_penalty", "final", "tier",
+)
+TRAP = ("trap_id", "severity", "side", "reason", "evidence")
+GHOST = (
+    "ghost_open", "ghost_high", "ghost_low", "ghost_close", "ghost_p5_low",
+    "ghost_p95_high", "ghost_uncertainty", "model_checkpoint_id",
+)
+JSON_COLUMNS = {
+    "predictions": ("layer_scores",),
+    "shadow_trades": ("layer_scores",),
+    "live_trades": ("reasoning",),
+    "paper_trades": ("reasoning",),
+    "brain_decisions": ("observation", "action_logits"),
+    "mode_change_log": ("gate_snapshot",),
+    "tax_events": (),
+    "symbol_performance_snapshots": (),
 }
 
 
-def compute_row_hash(prev_hash: str, row: dict[str, Any]) -> str:
-    """Replica of app.db.audit.compute_row_hash — kept inline so the
-    script is self-contained even if audit.py is refactored later.
-    """
-    canon = json.dumps(row, sort_keys=True, separators=(",", ":"), default=str)
-    payload = (prev_hash + canon).encode("utf-8")
-    return hashlib.sha256(payload).hexdigest()
+def literal_orders(root: pathlib.Path) -> dict[frozenset[str], list[tuple[str, ...]]]:
+    """The key order of every `evidence={...}` in the code."""
+    found: dict[frozenset[str], list[tuple[str, ...]]] = defaultdict(list)
+    for path in root.rglob("*.py"):
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf8"))):
+            if (isinstance(node, ast.keyword) and node.arg == "evidence"
+                    and isinstance(node.value, ast.Dict)):
+                keys = tuple(
+                    k.value for k in node.value.keys
+                    if isinstance(k, ast.Constant) and isinstance(k.value, str)
+                )
+                if keys not in found[frozenset(keys)]:
+                    found[frozenset(keys)].append(keys)
+    return found
 
 
-async def _discover_jsonb_cols(conn, table: str) -> set[str]:
-    """Return the set of JSONB column names on `table`."""
-    rows = (await conn.execute(sa.text(
-        """
-        SELECT column_name
-        FROM information_schema.columns
-        WHERE table_schema = 'public' AND table_name = :t
-          AND udt_name IN ('jsonb', 'json')
-        """
-    ), {"t": table})).all()
-    return {r.column_name for r in rows}
+def in_order(d: dict[str, Any], order: tuple[str, ...]) -> dict[str, Any]:
+    return {**{k: d[k] for k in order if k in d},
+            **{k: v for k, v in d.items() if k not in order}}
 
 
-def _strategy_b_redump(
-    row_dict: dict[str, Any], jsonb_cols: set[str],
+def as_written(
+    scores: dict[str, Any], orders: dict[frozenset[str], list[tuple[str, ...]]],
 ) -> dict[str, Any]:
-    """Strategy B: Re-serialize JSONB dict/list values via json.dumps with
-    COMPACT separators (",", ":") — matches Postgres ::text canonical."""
+    """layer_scores with its keys in the order the code wrote them."""
     out: dict[str, Any] = {}
-    for k, v in row_dict.items():
-        if k in jsonb_cols and isinstance(v, (dict, list)):
-            out[k] = json.dumps(v, separators=(",", ":"))
-        else:
-            out[k] = v
+    for k in sorted((k for k in scores if k.isdigit()), key=int):
+        v = scores[k]
+        out[k] = in_order(v, LAYER) if isinstance(v, dict) else v
+    rest = in_order({k: v for k, v in scores.items() if not k.isdigit()}, EXTRAS)
+    if isinstance(rest.get("traps_fired"), list):
+        traps = []
+        for f in rest["traps_fired"]:
+            f = in_order(f, TRAP)
+            ev = f.get("evidence")
+            if isinstance(ev, dict):
+                f["evidence"] = in_order(ev, (orders.get(frozenset(ev)) or [()])[0])
+            traps.append(f)
+        rest["traps_fired"] = traps
+    out.update(rest)
     return out
 
 
-def _strategy_d_default_separators(
-    row_dict: dict[str, Any], jsonb_cols: set[str],
-) -> dict[str, Any]:
-    """Strategy D: Re-serialize JSONB via json.dumps with DEFAULT separators
-    (", ", ": ") — matches how callers wrote it (json.dumps(d) without
-    separators arg). Tests dict-key-insertion-order preservation through
-    Postgres JSONB round-trip."""
-    out: dict[str, Any] = {}
-    for k, v in row_dict.items():
-        if k in jsonb_cols and isinstance(v, (dict, list)):
-            out[k] = json.dumps(v)  # default separators
-        else:
-            out[k] = v
-    return out
+def row_hash(prev: str, payload: dict[str, Any]) -> str:
+    text = json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str)
+    return hashlib.sha256((prev + text).encode()).hexdigest()
 
 
-def _strategy_e_sort_keys(
-    row_dict: dict[str, Any], jsonb_cols: set[str],
-) -> dict[str, Any]:
-    """Strategy E: Re-serialize JSONB with sort_keys=True + default separators.
-    Tests whether Postgres alphabetized keys at storage time and the original
-    write happened to use sort_keys=True (unlikely but worth checking)."""
-    out: dict[str, Any] = {}
-    for k, v in row_dict.items():
-        if k in jsonb_cols and isinstance(v, (dict, list)):
-            out[k] = json.dumps(v, sort_keys=True)
-        else:
-            out[k] = v
-    return out
+def big(n: str) -> int | float:
+    """1e+16 is stored as 10000000000000000; only a float prints it as 1e+16."""
+    return float(n) if len(n.lstrip("-")) > 16 else int(n)
 
 
-def _strategy_f_compact_sorted(
-    row_dict: dict[str, Any], jsonb_cols: set[str],
-) -> dict[str, Any]:
-    """Strategy F: Re-serialize JSONB with sort_keys=True + COMPACT separators.
-    Postgres canonical with deterministic key order."""
-    out: dict[str, Any] = {}
-    for k, v in row_dict.items():
-        if k in jsonb_cols and isinstance(v, (dict, list)):
-            out[k] = json.dumps(v, sort_keys=True, separators=(",", ":"))
-        else:
-            out[k] = v
-    return out
+def zero_variants(scores: dict[str, Any]) -> Iterator[dict[str, Any]]:
+    """Postgres has no -0.0 inside JSON, so one may have been lost."""
+    spots = [k for k in ("static_score", "final", "brain_adjust") if scores.get(k) == 0]
+    layers = [k for k, v in scores.items()
+              if isinstance(v, dict) and v.get("strength") == 0]
+    for pick in itertools.product((0.0, -0.0), repeat=len(spots)):
+        yield {**scores, **dict(zip(spots, pick, strict=True))}
+    for k in layers:
+        yield {**scores, k: {**scores[k], "strength": -0.0}}
 
 
-async def _verify_table(conn, table: str) -> dict[str, Any]:
-    """Verify chain for one table. Returns result dict."""
-    whitelist = HASH_PAYLOAD_COLUMNS[table]
-    jsonb_cols = await _discover_jsonb_cols(conn, table)
+def evidence_variants(scores: dict[str, Any]) -> Iterator[dict[str, Any]]:
+    traps = scores.get("traps_fired")
+    if not isinstance(traps, list) or not traps:
+        return
+    options = []
+    for f in traps:
+        ev = f.get("evidence") or {}
+        options.append(list(itertools.permutations(ev)) if len(ev) <= 5 else [tuple(ev)])
+    for n, pick in enumerate(itertools.product(*options)):
+        if n > 3000:
+            return
+        yield {**scores, "traps_fired": [
+            {**f, "evidence": {k: f["evidence"][k] for k in order}}
+            for f, order in zip(traps, pick, strict=True)
+        ]}
 
-    row_count = (await conn.execute(
-        sa.text(f"SELECT count(*) AS c FROM {table}")
-    )).scalar_one()
 
-    if row_count == 0:
-        return {
-            "table": table, "row_count": 0, "checked": 0,
-            "matches_a": 0, "matches_b": 0, "matches_c": 0,
-            "matches_d": 0, "matches_e": 0, "matches_f": 0,
-            "chain_breaks": 0,
-            "mismatches": 0, "jsonb_cols": sorted(jsonb_cols),
-            "violations": [],
-        }
-
-    # Get all column names so we can ::text-cast the JSONB ones
-    all_cols = (await conn.execute(sa.text(
-        "SELECT column_name FROM information_schema.columns "
-        "WHERE table_schema='public' AND table_name=:t ORDER BY ordinal_position"
-    ), {"t": table})).all()
-    all_col_names = [r.column_name for r in all_cols]
-
-    cols_a = []
-    for col in all_col_names:
-        if col in jsonb_cols:
-            cols_a.append(f"{col}::text AS {col}")
-        else:
-            cols_a.append(col)
-    select_a = ", ".join(cols_a)
-    select_bc = ", ".join(all_col_names)
-
-    limit = min(100, row_count)
-    rows_a = (await conn.execute(sa.text(
-        f"SELECT {select_a} FROM {table} ORDER BY id ASC LIMIT :lim"
-    ), {"lim": limit})).all()
-    rows_bc = (await conn.execute(sa.text(
-        f"SELECT {select_bc} FROM {table} ORDER BY id ASC LIMIT :lim"
-    ), {"lim": limit})).all()
-
-    # Chain anchor
-    if limit == row_count:
-        expected_prev = GENESIS_HASH
-    else:
-        first_id = rows_a[0].id
-        anchor = (await conn.execute(sa.text(
-            f"SELECT row_hash FROM {table} WHERE id < :fid "
-            f"ORDER BY id DESC LIMIT 1"
-        ), {"fid": first_id})).first()
-        expected_prev = anchor.row_hash if anchor else GENESIS_HASH
-
-    matches_a = matches_b = matches_c = matches_d = matches_e = matches_f = 0
-    chain_breaks = 0
-    violations: list[dict[str, Any]] = []
-
-    for row_a, row_bc in zip(rows_a, rows_bc, strict=True):
-        rd_a = dict(row_a._mapping)
-        rd_bc = dict(row_bc._mapping)
-        filt_a = {k: v for k, v in rd_a.items() if k in whitelist}
-        filt_c = {k: v for k, v in rd_bc.items() if k in whitelist}
-        filt_b = _strategy_b_redump(filt_c, jsonb_cols)
-        filt_d = _strategy_d_default_separators(filt_c, jsonb_cols)
-        filt_e = _strategy_e_sort_keys(filt_c, jsonb_cols)
-        filt_f = _strategy_f_compact_sorted(filt_c, jsonb_cols)
-
-        hash_a = compute_row_hash(expected_prev, filt_a)
-        hash_b = compute_row_hash(expected_prev, filt_b)
-        hash_c = compute_row_hash(expected_prev, filt_c)
-        hash_d = compute_row_hash(expected_prev, filt_d)
-        hash_e = compute_row_hash(expected_prev, filt_e)
-        hash_f = compute_row_hash(expected_prev, filt_f)
-
-        stored_hash = rd_bc["row_hash"]
-        stored_prev = rd_bc["prev_hash"]
-        prev_link_ok = (stored_prev == expected_prev)
-        if not prev_link_ok:
-            chain_breaks += 1
-
-        any_match = False
-        if prev_link_ok and hash_a == stored_hash:
-            matches_a += 1
-            any_match = True
-        if prev_link_ok and hash_b == stored_hash:
-            matches_b += 1
-            any_match = True
-        if prev_link_ok and hash_c == stored_hash:
-            matches_c += 1
-            any_match = True
-        if prev_link_ok and hash_d == stored_hash:
-            matches_d += 1
-            any_match = True
-        if prev_link_ok and hash_e == stored_hash:
-            matches_e += 1
-            any_match = True
-        if prev_link_ok and hash_f == stored_hash:
-            matches_f += 1
-            any_match = True
-
-        if not any_match:
-            # Sample the JSONB value as both forms for diagnostic
-            jsonb_samples = {}
-            for j_col in jsonb_cols:
-                txt = filt_a.get(j_col)
-                obj = filt_c.get(j_col)
-                jsonb_samples[j_col] = {
-                    "as_text_first_200": (str(txt)[:200] + "…") if txt is not None and len(str(txt)) > 200 else txt,
-                    "as_object_first_200": (str(obj)[:200] + "…") if obj is not None and len(str(obj)) > 200 else obj,
+def candidates(
+    table: str, row: dict[str, Any],
+    orders: dict[frozenset[str], list[tuple[str, ...]]],
+) -> Iterator[tuple[str, dict[str, Any]]]:
+    """Every form the writer could have hashed this row in, likeliest first."""
+    base = {k: row[k] for k in HASH_PAYLOAD_COLUMNS[table] if k in row}
+    if table == "predictions" and all(base.get(k) is None for k in GHOST):
+        base = {k: v for k, v in base.items() if k not in GHOST}
+    cols = [c for c in JSON_COLUMNS[table] if base.get(c) is not None]
+    if not cols:
+        yield "plain", base
+        if table == "live_trades":
+            yield "plain, order id", {**base, "binance_order_id": row["binance_order_id"]}
+        return
+    if table == "brain_decisions":
+        yield "list", {**base, **{
+            c: json.dumps(json.loads(base[c]), separators=(",", ":")) for c in cols
+        }}
+        return
+    col = cols[0]
+    raw = json.loads(base[col], parse_int=big)
+    if table in ("predictions", "shadow_trades") and isinstance(raw, dict):
+        w = as_written(raw, orders)
+        yield "writer order", {**base, col: json.dumps(w)}
+        yield "database order", {**base, col: json.dumps(raw)}
+        iso = {k: v.isoformat() for k, v in base.items() if hasattr(v, "isoformat")}
+        yield "iso times", {**base, **iso, col: json.dumps(w)}
+        for v in zero_variants(w):
+            yield "minus zero", {**base, col: json.dumps(v)}
+        for v in evidence_variants(w):
+            yield "evidence order", {**base, col: json.dumps(v)}
+        return
+    for obj in (raw, *([dict(p) for p in itertools.permutations(raw.items())]
+                       if isinstance(raw, dict) and len(raw) <= 7 else [])):
+        for seps in ((", ", ": "), (",", ":")):
+            text = json.dumps(obj, separators=seps)
+            yield "json", {**base, col: text}
+            if table == "live_trades":
+                yield "json, order id", {
+                    **base, col: text, "binance_order_id": row["binance_order_id"],
                 }
-            violations.append({
-                "row_id": rd_bc["id"],
-                "prev_link_ok": prev_link_ok,
-                "stored_row_hash": stored_hash[:16] + "…",
-                "hash_a_text_compact": hash_a[:16] + "…",
-                "hash_b_compact_redump": hash_b[:16] + "…",
-                "hash_c_raw_asyncpg": hash_c[:16] + "…",
-                "hash_d_default_sep": hash_d[:16] + "…",
-                "hash_e_sort_default": hash_e[:16] + "…",
-                "hash_f_sort_compact": hash_f[:16] + "…",
-                "jsonb_samples": jsonb_samples,
-            })
 
-        expected_prev = stored_hash  # walk the chain regardless
 
-    return {
-        "table": table,
-        "row_count": row_count,
-        "checked": limit,
-        "matches_a": matches_a,
-        "matches_b": matches_b,
-        "matches_c": matches_c,
-        "matches_d": matches_d,
-        "matches_e": matches_e,
-        "matches_f": matches_f,
-        "chain_breaks": chain_breaks,
-        "mismatches": len(violations),
-        "jsonb_cols": sorted(jsonb_cols),
-        "violations": violations[:2],  # first 2 only
-    }
+def reproduces(
+    table: str, row: dict[str, Any],
+    orders: dict[frozenset[str], list[tuple[str, ...]]], tries: int | None = None,
+) -> str | None:
+    """How the row's stored hash was reproduced, or None if it was not."""
+    for how, payload in itertools.islice(candidates(table, row, orders), tries):
+        if row_hash(row["prev_hash"], payload) == row["row_hash"]:
+            return how
+    return None
+
+
+async def check_table(conn: Any, table: str, orders: Any, limit: int | None) -> bool:
+    import sqlalchemy as sa
+
+    cols = [r[0] for r in (await conn.execute(sa.text(
+        "SELECT column_name FROM information_schema.columns WHERE table_schema = 'public' "
+        "AND table_name = :t ORDER BY ordinal_position"), {"t": table})).all()]
+    if not cols:
+        print(f"\n{table}: NOT CHECKED, no such table")
+        return False
+    select = ", ".join(f"{c}::text AS {c}" if c in JSON_COLUMNS[table] else c for c in cols)
+    where = f"WHERE id > (SELECT max(id) FROM {table}) - {limit}" if limit else ""
+    prev = None if limit else GENESIS_HASH
+    n, links, how = 0, 0, Counter()
+    bad: list[int] = []
+    samples: list[dict[str, Any]] = []
+    months: dict[str, list[int]] = defaultdict(lambda: [0, 0])
+    stamp = next((c for c in ("closed_at", "ts", "computed_at", "opened_at", "changed_at")
+                  if c in cols), None)
+    result = await conn.stream(
+        sa.text(f"SELECT {select} FROM {table} {where} ORDER BY id"),
+        execution_options={"yield_per": 500},
+    )
+    async for r in result:
+        row = dict(r._mapping)
+        n += 1
+        if prev is not None and row["prev_hash"] != prev:
+            links += 1
+            print(f"  BROKEN LINK before id {row['id']}")
+        prev = row["row_hash"]
+        # Once many rows fail, the recipe is wrong: stop trying the slow forms.
+        ok = reproduces(table, row, orders, 3 if len(bad) > 300 else None)
+        month = str(row.get(stamp) or row.get("opened_at"))[:7]
+        months[month][0] += 1
+        if ok:
+            how[ok] += 1
+        else:
+            months[month][1] += 1
+            bad.append(row["id"])
+            if len(samples) < 3 or len(bad) % 1000 == 0:
+                samples.append(row)
+    print(f"\n{table}: {n} rows, {links} broken links, {len(bad)} whose content does "
+          f"not reproduce its hash")
+    print("  reproduced as:", dict(how))
+    for m, (total, b) in sorted(months.items()):
+        print(f"  {m}: {total} rows, {b} not reproduced")
+    if bad:
+        print("  not reproduced, ids:", bad[0], "to", bad[-1], bad[:60])
+        for row in samples[:8]:
+            print("   ", json.dumps(row, default=str)[:1500])
+    return not links and not bad
 
 
 async def main() -> int:
-    url = os.environ.get("DATABASE_URL")
-    if not url:
-        print("ERROR: DATABASE_URL not set", file=sys.stderr)
-        return 2
-    engine = create_async_engine(url)
-    rows_output: list[dict[str, Any]] = []
-    overall_mismatches = 0
-    try:
-        async with engine.connect() as conn:
-            for table in sorted(HASH_PAYLOAD_COLUMNS.keys()):
-                try:
-                    r = await _verify_table(conn, table)
-                except Exception as e:  # noqa: BLE001
-                    rows_output.append({
-                        "table": table, "error": f"{type(e).__name__}: {e}",
-                    })
-                    continue
-                rows_output.append(r)
-                overall_mismatches += r["mismatches"]
-    finally:
-        await engine.dispose()
+    import sqlalchemy as sa
+    from sqlalchemy.ext.asyncio import create_async_engine
 
-    print()
-    print(f"{'Table':<18} {'Rows':>5} {'Chk':>4} {'M-A':>4} {'M-B':>4} {'M-C':>4} {'M-D':>4} {'M-E':>4} {'M-F':>4} {'Brk':>4} {'Bad':>4}  JSONB cols")
-    print("-" * 120)
-    for r in rows_output:
-        if "error" in r:
-            print(f"{r['table']:<18} ERROR: {r['error']}")
-            continue
-        print(
-            f"{r['table']:<18} "
-            f"{r['row_count']:>5} "
-            f"{r['checked']:>4} "
-            f"{r['matches_a']:>4} "
-            f"{r['matches_b']:>4} "
-            f"{r['matches_c']:>4} "
-            f"{r['matches_d']:>4} "
-            f"{r['matches_e']:>4} "
-            f"{r['matches_f']:>4} "
-            f"{r.get('chain_breaks', 0):>4} "
-            f"{r['mismatches']:>4}  "
-            f"{','.join(r['jsonb_cols']) or '-'}"
-        )
-
-    has_diagnostics = any(r.get("violations") for r in rows_output)
-    if has_diagnostics:
-        print()
-        print("=== DIAGNOSTICS (first 2 violations per table) ===")
-        for r in rows_output:
-            if r.get("violations"):
-                print(f"\n[{r['table']}]")
-                print(json.dumps(r["violations"], indent=2, default=str))
-
-    print()
-    print(f"TOTAL_MISMATCHES={overall_mismatches}")
-    print("Legend:")
-    print("  M-A = JSONB read as ::text from Postgres (canonical compact form)")
-    print("  M-B = JSONB re-dumped json.dumps(separators=(',',':'))  [compact, insertion order]")
-    print("  M-C = raw asyncpg-decoded object (dict/list, no re-serialization)")
-    print("  M-D = JSONB re-dumped json.dumps(d)                     [default separators ', ' + ': ' with spaces]")
-    print("  M-E = JSONB re-dumped json.dumps(d, sort_keys=True)     [default sep + alpha key order]")
-    print("  M-F = JSONB re-dumped json.dumps(d, sort_keys=True, separators=(',',':'))  [compact + alpha]")
-    print("  Brk = rows where stored prev_hash != previous row's row_hash (chain link broken)")
-    return 0 if overall_mismatches == 0 else 1
+    limit = int(sys.argv[1]) if len(sys.argv) > 1 else None
+    orders = literal_orders(pathlib.Path(__file__).resolve().parents[1] / "app")
+    engine = create_async_engine(os.environ["DATABASE_URL"])
+    good = True
+    async with engine.connect() as conn:
+        await conn.execute(sa.text("SET TRANSACTION READ ONLY"))
+        for table in HASH_PAYLOAD_COLUMNS:
+            good &= await check_table(conn, table, orders, limit)
+    await engine.dispose()
+    print("\nINTACT: every row links and reproduces its hash" if good
+          else "\nNOT ATTESTED: see above")
+    return 0 if good else 1
 
 
 if __name__ == "__main__":

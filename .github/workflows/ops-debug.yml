@@ -627,18 +627,11 @@ jobs:
                    GROUP BY worker_name ORDER BY worker_name;\""
               ;;
             audit-replay-verify)
-              # READ-ONLY: replay-identity verification across all 7
-              # hash-chained tables. Reads each row's columns, recomputes
-              # row_hash via 3 strategies (JSONB-as-text, asyncpg-redumped,
-              # raw-asyncpg), compares to stored row_hash, reports per-table
-              # match counts. Script is base64-encoded and piped via SSH
-              # stdin to `docker compose exec -T backend python -` so it
-              # runs against prod's DATABASE_URL without modifying prod
-              # filesystem or git state.
-              SCRIPT_B64=$(base64 -w0 backend/scripts/verify_audit_replay.py)
-              ssh -i ~/.ssh/hetzner_key "$USER_DEFAULTED@$HETZNER_HOST" \
-                "cd $DIR_DEFAULTED && echo '$SCRIPT_B64' | base64 -d | \
-                 docker compose exec -T backend python -"
+              # READ-ONLY. Every row of every hash-chained table: does it link,
+              # and does its content still produce its hash? This ref's script,
+              # in its own process at low priority, with the deployed code's
+              # hash rules. INPUT_DAYS does not apply. Takes a few minutes.
+              tar -C backend -cz app scripts/verify_audit_replay.py                 | ssh -i ~/.ssh/hetzner_key -o ServerAliveInterval=30 "$USER_DEFAULTED@$HETZNER_HOST"                   "docker exec -i tr-backend sh -c 'rm -rf /tmp/attest && mkdir /tmp/attest && tar xz -C /tmp/attest && cd /tmp/attest && nice -n 19 python -u scripts/verify_audit_replay.py; rc=\$?; rm -rf /tmp/attest; exit \$rc'"
               ;;
             staging-verify)
               # READ-ONLY: hotfix #171 verification against STAGING only.
