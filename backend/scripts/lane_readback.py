@@ -355,6 +355,33 @@ def volume_readability(elapsed_h: float) -> str:
     return "24h complete -- window B (hours 12-24) is the volume read"
 
 
+def mtf_coverage(hours: Iterable[tuple[datetime, int, int]]) -> dict:
+    """Share of directional predictions that carried a multi-timeframe read.
+
+    `hours` is (hour, directional, missing). The MTF gate fails OPEN on a
+    missing read, so a window below 100% sent cards no MTF gate had checked
+    and its volume is inflated. Every hour below 100% is listed: an hour
+    cut from the list is an hour nobody is told about.
+    """
+    rows = sorted(hours)
+    n, missing = sum(r[1] for r in rows), sum(r[2] for r in rows)
+    return {"n": n, "missing": missing, "covered": None if n == 0 else (n - missing) / n,
+            "bad_hours": [r for r in rows if r[2] > 0]}
+
+
+def mtf_coverage_note(cov: dict, ungated: int, sent: int) -> str:
+    """One line, printed BESIDE the volume it qualifies."""
+    if cov["covered"] is None:
+        return "MTF read coverage: no directional predictions yet"
+    head = (f"MTF read coverage {cov['covered']:.1%} ({cov['missing']} of {cov['n']} directional "
+            f"predictions had none)")
+    if not cov["missing"]:
+        return f"{head}; 0 of {sent} cards sent without one"
+    return (f"!! DEGRADED: {head}; {ungated} of {sent} cards went out with no MTF check, and volume "
+            f"is inflated in "
+            + ", ".join(f"{h.strftime('%m-%d %Hh')} {m}/{k}" for h, k, m in cov["bad_hours"]))
+
+
 def bars_due(start: datetime, now: datetime, bar_s: int,
              write_slack_s: int = WRITE_SLACK_SECONDS) -> int:
     """Bar-opens on the epoch grid at or after `start` whose row is due by
@@ -457,6 +484,23 @@ def parse_docker_time(raw: str | None) -> datetime | None:
         return None
     frac = (m.group(2) or "")[:6].ljust(6, "0")
     return datetime.fromisoformat(f"{m.group(1)}.{frac}").replace(tzinfo=timezone.utc)
+
+
+def c3_predates_fleet(evaluated_at: object, snapshot_at: datetime | None) -> bool:
+    """True when C3's last look is OLDER than the newest fleet snapshot.
+
+    The fleet changes every ~7h and C3 reads it on its own 5-minute tick, so
+    for minutes after a refresh the two differ with nothing wrong -- and a
+    difference fires trigger 2, an IMMEDIATE revert. Anything unreadable is
+    False: this may only excuse a mismatch it can prove is a race.
+    """
+    if snapshot_at is None or not isinstance(evaluated_at, str):
+        return False
+    try:
+        seen = datetime.fromisoformat(evaluated_at)
+    except ValueError:
+        return False
+    return seen.tzinfo is not None and seen < snapshot_at
 
 
 def parse_env_lines(text: str | None) -> dict[str, str] | None:
@@ -693,10 +737,19 @@ async def main() -> int:
         print(f"    fleet snapshot by cohort = {[(r[0], r[1]) for r in fleet]}")
         print(f"    independent expected = fleet {len(fleet_pairs)} + singleton 1 - overlap {overlap} "
               f"= {independent}")
+        snaps = (await s.execute(sa.text(
+            "SELECT snapshot_at, count(*) FROM live_fleet_universe WHERE snapshot_at > now() - interval '60 hours' "
+            "GROUP BY 1 ORDER BY 1 DESC"
+        ))).all()
+        print("    fleet size, newest first: "
+              + ", ".join(f"{t.strftime('%m-%d %H:%M')} {n}" for t, n in snaps[:9])
+              + "  (30 days to 2026-12-11: 44-72, median 54)")
+        snap_at = snaps[0][0] if snaps else None
         c3_lane = None if c3v is None else c3v.get("lane")
         c3_expected = None if c3v is None else c3v.get("expected")
         c3_match: bool | None = None
-        if c3v is not None and not c3v.get("suppressed"):
+        c3_stale_view = c3_predates_fleet(None if c3v is None else c3v.get("evaluated_at"), snap_at)
+        if c3v is not None and not c3v.get("suppressed") and not c3_stale_view:
             c3_match = c3_expected == independent and c3v.get("expected_timeframes") == [c3_lane]
             print(f"    RUNNING C3: lane {c3_lane}, expected {c3_expected} on "
                   f"{c3v.get('expected_timeframes')} -> {'MATCH' if c3_match else 'MISMATCH'}")
@@ -891,8 +944,32 @@ async def main() -> int:
             "SELECT date_trunc('hour', ts) AS h, count(*) AS n, "
             "count(*) FILTER (WHERE mtf_agreement IS NULL) AS missing "
             "FROM predictions WHERE timeframe = :tf AND ts >= :t "
-            "AND direction IN ('LONG', 'SHORT') GROUP BY 1 ORDER BY 1 DESC LIMIT 12"
+            "AND direction IN ('LONG', 'SHORT') GROUP BY 1 ORDER BY 1 DESC"
         ), {"tf": target, "t": lane_since})).all()
+        cov = mtf_coverage((r.h, r.n, r.missing) for r in mtf_by_hour)
+        cards = (await s.execute(sa.text(
+            "SELECT count(*) AS n, count(*) FILTER (WHERE p.mtf_agreement IS NULL) AS ungated "
+            "FROM dispatch_decisions d JOIN predictions p ON p.symbol = d.symbol "
+            "AND p.timeframe = d.timeframe AND p.ts = d.ts "
+            "WHERE d.timeframe = :tf AND d.outcome = 'sent_telegram' AND d.ts >= :t"
+        ), {"tf": target, "t": lane_since})).one()
+        cov_note = mtf_coverage_note(cov, cards.ungated, cards.n)
+        # How often layer 2 agrees, and whether that or the score moves the
+        # count: the boost turns `bar` into `bar - boost` on the raw score
+        # for any bar layer 2 agrees on.
+        l2_rows = (await s.execute(sa.text(
+            "SELECT p.timeframe = :tf AS lane, count(*) AS n, count(*) FILTER (WHERE l.agree) AS agree, "
+            "count(*) FILTER (WHERE abs(p.final_score) >= :eff) AS high, "
+            "count(*) FILTER (WHERE abs(p.final_score) >= :eff AND l.agree) AS high_agree, "
+            "count(*) FILTER (WHERE abs(p.final_score) >= :eff AND p.ts >= :t) AS since "
+            "FROM predictions p CROSS JOIN LATERAL (SELECT "
+            "  (p.layer_scores->'2'->>'confidence')::float8 >= :mc "
+            "  AND p.layer_scores->'2'->>'direction' = p.direction AS agree) l "
+            "WHERE p.direction IN ('LONG', 'SHORT') AND p.symbol LIKE '%/%' AND ("
+            "(p.timeframe = :tf AND p.ts >= :t) OR (p.timeframe = :b AND p.timeframe <> :tf "
+            "AND p.ts >= CAST(:t AS timestamptz) - interval '30 days' AND p.ts < :t)) GROUP BY 1"
+        ), {"tf": target, "b": BASE_LANE, "t": lane_since, "mc": float(st.PATTERN_BOOST_MIN_CONFIDENCE),
+            "eff": raw_bar - (float(st.PATTERN_BOOST_AMOUNT) if st.PATTERN_BOOST_ENABLED else 0.0)})).all()
         cohort_rows = (await s.execute(sa.text(
             "SELECT p.symbol_source AS cohort, count(DISTINCT p.symbol) AS syms, "
             "count(*) AS directional, count(*) FILTER (WHERE d.id IS NULL) AS dropped, "
@@ -972,6 +1049,9 @@ async def main() -> int:
         print(f"    all outcomes: {[(o, n) for o, n in others]}")
         print(f"    window A [0h,24h) sent = {vt['window_a']}   "
               f"window B [12h,24h) sent = {vt['window_b']} -> {vt['window_b_per_day']}/day")
+        print(f"    {cov_note}")
+        print(f"    fleet {independent} pairs -> dedup ceiling {independent * 4}/day; "
+              f"no weekend adjustment (1h cards run ~0.65x on Sat/Sun, 32 weekend days to 2026-12-06)")
         print(f"    dedup suppression = {supp}/{reach} reaching dedup "
               f"= {100.0 * supp / reach if reach else 0.0:.1f}%")
         lat = [(r.created_at - (r.ts + timedelta(seconds=LANE_SECONDS))).total_seconds()
@@ -1144,9 +1224,15 @@ async def main() -> int:
 
     print()
     print(f"[12] INPUTS AND FILTERS, {target}, {'since the flip' if flip_at else 'last 24h'}")
-    print("    directional predictions with NO multi-timeframe read, by hour, newest first "
-          "(the MTF gate fails OPEN on these): "
-          + (", ".join(f"{r.h.strftime('%d %Hh')} {r.missing}/{r.n}" for r in mtf_by_hour) or "none yet"))
+    print(f"    {cov_note}")
+    print("    a PARTIAL failure is not counted above: each failed timeframe votes 0, which lowers agreement and "
+          "SUPPRESSES cards; those are '[log] mtf fetch failures by timeframe'")
+    for r in sorted(l2_rows, key=lambda r: not r.lane):
+        print(f"    layer 2 agrees at confidence >= {st.PATTERN_BOOST_MIN_CONFIDENCE}, "
+              f"{target + ' since the flip' if r.lane else BASE_LANE + ', 30 days before'}: {r.agree} of {r.n} "
+              f"directional ({r.agree / r.n:.1%}); among |score| >= bar minus boost: {r.high_agree} of {r.high}"
+              f"{f' ({r.high_agree / r.high:.1%})' if r.high else ''}")
+    print("      (15m replay, 30 days: 67.4% of 92,338, and 94.3% of 1,628)")
     for r in cohort_rows:
         print(f"    {r.cohort:21s} {r.syms:3d} symbols  directional {r.directional:4d}, dropped by the liquidity "
               f"re-check {r.dropped:3d} | cleared {raw_bar}: {r.cleared:3d}, of which dropped {r.cleared_dropped}, "
@@ -1165,6 +1251,8 @@ async def main() -> int:
              and site not in ("host .env", "container env")}
     if wrong and state in ("FLIPPED", "FLIP_PENDING", "REVERTED", "NOT_FLIPPED"):
         verdicts.append(f"TRIGGER 3: not every site is on {target}: {wrong} -> read the running object")
+    if cov["missing"]:
+        verdicts.append(f"NOT a revert trigger, TELL THE OPERATOR NOW: {cov_note}")
     if once == "NO":
         verdicts.append(f"TRIGGER 3: {SINGLETON} is NOT exactly once on {target} -> two writers on one "
                         "pair; read the running object")

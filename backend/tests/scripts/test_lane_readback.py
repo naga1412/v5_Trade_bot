@@ -16,6 +16,7 @@ import scripts.lane_readback as lane_readback
 from scripts.lane_readback import (
     bars_behind,
     bars_due,
+    c3_predates_fleet,
     established_to,
     fetch_log_summary,
     flip_bar,
@@ -23,6 +24,8 @@ from scripts.lane_readback import (
     lane_runs,
     lane_state,
     low_side_reading,
+    mtf_coverage,
+    mtf_coverage_note,
     off_hour_share,
     off_hour_writers,
     parse_docker_time,
@@ -456,3 +459,59 @@ def test_every_query_runs_in_EVERY_lane_state() -> None:
             if ".execute(" in body:
                 guarded.append(f"line {i + 1}: {line.strip()}")
     assert guarded == []
+
+
+def _hours(*missing: int) -> list[tuple[datetime, int, int]]:
+    return [(FLIP + timedelta(hours=i), 50, m) for i, m in enumerate(missing)]
+
+
+def test_mtf_coverage_counts_over_EVERY_hour_not_the_newest_few() -> None:
+    """The wedge lasts hours to days. One blind hour at the START of a 30h
+    window must still be reported at the end of it."""
+    cov = mtf_coverage(_hours(50, *[0] * 29))
+    assert (cov["n"], cov["missing"]) == (1500, 50)
+    assert cov["covered"] == 1450 / 1500
+    assert cov["bad_hours"] == [(FLIP, 50, 50)]
+
+
+def test_a_degraded_window_says_so_WITH_the_cards_it_let_through() -> None:
+    note = mtf_coverage_note(mtf_coverage(_hours(0, 20)), ungated=3, sent=7)
+    assert note.startswith("!! DEGRADED")
+    assert "80.0% (20 of 100" in note
+    assert "3 of 7 cards went out with no MTF check" in note
+    assert "12-07 07h 20/50" in note and "12-07 06h" not in note
+
+
+def test_full_coverage_is_stated_not_silent() -> None:
+    note = mtf_coverage_note(mtf_coverage(_hours(0, 0)), ungated=0, sent=4)
+    assert note == ("MTF read coverage 100.0% (0 of 100 directional predictions had none); "
+                    "0 of 4 cards sent without one")
+
+
+def test_no_predictions_is_not_reported_as_full_coverage() -> None:
+    assert mtf_coverage([])["covered"] is None
+    assert "100" not in mtf_coverage_note(mtf_coverage([]), ungated=0, sent=0)
+
+
+def test_the_hourly_mtf_query_carries_no_LIMIT() -> None:
+    """It used to stop at 12 hours, so a 24h read could not see a blind
+    hour older than that."""
+    src = Path(lane_readback.__file__).read_text(encoding="utf-8")
+    q = src[src.index("mtf_by_hour = "):src.index("cov = mtf_coverage(")]
+    assert "LIMIT" not in q
+
+
+def test_a_fleet_refresh_C3_has_not_seen_yet_is_not_a_revert() -> None:
+    """The heartbeat's own format. Parsed with the docker parser it returns
+    None, and the guard would never once have applied."""
+    snap = datetime(2026, 12, 11, 7, 49, tzinfo=timezone.utc)
+    assert c3_predates_fleet("2026-12-11T07:48:04+00:00", snap) is True
+    assert c3_predates_fleet("2026-12-11T07:53:04+00:00", snap) is False
+
+
+def test_the_race_excuse_never_covers_what_it_cannot_read() -> None:
+    snap = datetime(2026, 12, 11, 7, 49, tzinfo=timezone.utc)
+    assert c3_predates_fleet(None, snap) is False
+    assert c3_predates_fleet("garbage", snap) is False
+    assert c3_predates_fleet("2026-12-11T07:48:04", snap) is False
+    assert c3_predates_fleet("2026-12-11T07:48:04+00:00", None) is False
