@@ -124,6 +124,14 @@ async def test_pages_when_bear_comes_back_after_a_lift(world):
 
 
 @pytest.mark.asyncio
+async def test_a_further_move_after_a_page_waits_its_own_48_hours(world):
+    db = await _db()
+    await _live(db, world, "neutral", "neutral", "neutral")
+    pages = await _live(db, world, "bull", "bull", "bull", start=T0 + timedelta(days=3))
+    assert [(h, f.details["regime"]) for h, f in pages] == [(48, "bull")]
+
+
+@pytest.mark.asyncio
 async def test_repeats_daily_and_stops_after_three(world):
     pages = await _live(await _db(), world, *["neutral"] * 8)
     assert [h for h, _ in pages] == [48, 72, 96]
