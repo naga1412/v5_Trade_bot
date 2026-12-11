@@ -1237,7 +1237,7 @@ jobs:
                  echo '[host] unattended-upgrades:'; apt-config dump 2>/dev/null | grep -iE 'Unattended-Upgrade::(Automatic-Reboot|Remove|Package-Blacklist)|APT::Periodic::Unattended' ; \
                  echo '[host] apt timers:'; systemctl list-timers apt-daily-upgrade.timer --no-pager 2>/dev/null | head -2; \
                  echo '[host] scheduled shutdown:' \$(cat /run/systemd/shutdown/scheduled 2>/dev/null | tr '\n' ' '); \
-                 echo '[host] crontab:'; crontab -l 2>/dev/null | grep -vE '^ *(#|$)' | cut -c1-120" || true
+                 echo '[host] memory used %:' \$(free | awk '/^Mem:/ {printf \"%d\", (\$3/\$2)*100}') '(watchdog.sh restarts the backend above 90)';                  echo '[host] brain cron, last 2 nights:'; ls -t /var/log/*brain* /opt/trading-radar/logs/*brain* 2>/dev/null | head -3; grep -hE '▶|✓|✗|restart|gate_' /var/log/trading-radar-brain-cron.log 2>/dev/null | tail -24 | cut -c1-180;                  echo '[host] watchdog actions, last 5:'; grep -hE 'EXEC|restarted|ACTION' /var/log/trading-radar-watchdog.log 2>/dev/null | tail -5 | cut -c1-180;                  echo '[host] crontab:'; crontab -l 2>/dev/null | grep -vE '^ *(#|$)' | cut -c1-120" || true
               CENV=$(ssh -i ~/.ssh/hetzner_key "$SSH_T" \
                 "docker inspect tr-backend --format '{{range .Config.Env}}{{println .}}{{end}}' | grep -E '$KEYS' || true")
               HENV=$(ssh -i ~/.ssh/hetzner_key "$SSH_T" \
