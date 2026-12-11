@@ -541,7 +541,7 @@ async def main() -> int:
             print("    !! STARTED long after CREATED: the process restarted without being recreated, so "
                   "the trial clock (created) and the warm-up clock (started) differ")
         a = created_at
-        print(f"    TRIAL ANCHOR = container created. now = T+{(now - a).total_seconds() / 3600:.2f}h; "
+        print(f"    TRIAL ANCHOR = container created (a restart moves `started`, never `created`). now = T+{(now - a).total_seconds() / 3600:.2f}h; "
               + "  ".join(f"T+{h:g}h {(a + timedelta(hours=h)).strftime('%m-%dT%H:%M:%SZ')}"
                           for h in (0.5, 6, 12, 24, 72)))
         print(f"    thin_orderbook can first fire ~{(started_at + timedelta(hours=60)).strftime('%m-%dT%H:%M')}Z "
@@ -881,6 +881,42 @@ async def main() -> int:
             "SELECT count(DISTINCT symbol) FROM asset_universe "
             "WHERE snapshot_at = (SELECT max(snapshot_at) FROM asset_universe)"
         ))).scalar_one()
+        # [12] MTF health and the liquidity re-check, since the flip. A
+        # directional prediction with no decision row was dropped by the
+        # dispatch-time liquidity re-check, which logs and returns before
+        # any gate; established_top20 skips the re-check and is the control.
+        # "Cleared" adds the gate's own layer-2 boost / penalty.
+        lane_since = flip_ref if flip_at is not None else now - timedelta(hours=24)
+        mtf_by_hour = (await s.execute(sa.text(
+            "SELECT date_trunc('hour', ts) AS h, count(*) AS n, "
+            "count(*) FILTER (WHERE mtf_agreement IS NULL) AS missing "
+            "FROM predictions WHERE timeframe = :tf AND ts >= :t "
+            "AND direction IN ('LONG', 'SHORT') GROUP BY 1 ORDER BY 1 DESC LIMIT 12"
+        ), {"tf": target, "t": lane_since})).all()
+        cohort_rows = (await s.execute(sa.text(
+            "SELECT p.symbol_source AS cohort, count(DISTINCT p.symbol) AS syms, "
+            "count(*) AS directional, count(*) FILTER (WHERE d.id IS NULL) AS dropped, "
+            "count(*) FILTER (WHERE m.clears) AS cleared, "
+            "count(*) FILTER (WHERE m.clears AND d.id IS NULL) AS cleared_dropped, "
+            "count(*) FILTER (WHERE m.clears AND abs(p.final_score) < :bar) AS needs_boost, "
+            "count(*) FILTER (WHERE d.outcome = 'sent_telegram') AS sent "
+            "FROM predictions p LEFT JOIN dispatch_decisions d ON d.symbol = p.symbol "
+            "AND d.timeframe = p.timeframe AND d.ts = p.ts "
+            "CROSS JOIN LATERAL (SELECT (p.layer_scores->'2'->>'confidence')::float8 >= :mc AS sure, "
+            "  p.layer_scores->'2'->>'direction' AS dir) l "
+            "CROSS JOIN LATERAL (SELECT abs(p.final_score) + CASE "
+            "  WHEN l.sure AND l.dir = p.direction THEN :boost "
+            "  WHEN l.sure AND l.dir IN ('LONG', 'SHORT') THEN -CAST(:pen AS float8) ELSE 0 END >= :bar "
+            "  AS clears) m "
+            "WHERE p.timeframe = :tf AND p.ts >= :t AND p.direction IN ('LONG', 'SHORT') "
+            "GROUP BY 1 ORDER BY 1"
+        ), {"tf": target, "t": lane_since, "bar": raw_bar, "mc": float(st.PATTERN_BOOST_MIN_CONFIDENCE),
+            "boost": float(st.PATTERN_BOOST_AMOUNT) if st.PATTERN_BOOST_ENABLED else 0.0,
+            "pen": float(st.PATTERN_PENALTY_AMOUNT) if st.PATTERN_BOOST_ENABLED else 0.0})).all()
+        overdue = (await s.execute(sa.text(
+            "SELECT count(*) FROM prediction_validations WHERE validated_at IS NULL "
+            "AND unvalidatable_reason IS NULL AND target_ts <= now()"
+        ))).scalar_one()
         if started_at is not None:
             boot_decisions = (await s.execute(sa.text(
                 "SELECT ts, outcome, extract(epoch FROM created_at - ts) - :bar AS late "
@@ -1105,6 +1141,20 @@ async def main() -> int:
     for t, v in sorted(by_close.items())[-6:]:
         print(f"      close {(t + timedelta(seconds=bar_s)).strftime('%m-%d %H:%M')}Z  n={len(v)}  "
               f"first {min(v):.0f}s  median {percentile(v, 0.5):.0f}s  last {max(v):.0f}s")
+
+    print()
+    print(f"[12] INPUTS AND FILTERS, {target}, {'since the flip' if flip_at else 'last 24h'}")
+    print("    directional predictions with NO multi-timeframe read, by hour, newest first "
+          "(the MTF gate fails OPEN on these): "
+          + (", ".join(f"{r.h.strftime('%d %Hh')} {r.missing}/{r.n}" for r in mtf_by_hour) or "none yet"))
+    for r in cohort_rows:
+        print(f"    {r.cohort:21s} {r.syms:3d} symbols  directional {r.directional:4d}, dropped by the liquidity "
+              f"re-check {r.dropped:3d} | cleared {raw_bar}: {r.cleared:3d}, of which dropped {r.cleared_dropped}, "
+              f"needing the L2 boost {r.needs_boost} | sent {r.sent}")
+    print(f"    L2 boost {'ON' if st.PATTERN_BOOST_ENABLED else 'OFF'}: +{st.PATTERN_BOOST_AMOUNT} agree / "
+          f"-{st.PATTERN_PENALTY_AMOUNT} oppose at layer-2 confidence >= {st.PATTERN_BOOST_MIN_CONFIDENCE}; "
+          f"MTF_MIN_AGREEMENT_1H {st.MTF_MIN_AGREEMENT_1H}, MTF_HIGHER_TF_VETO {st.MTF_HIGHER_TF_VETO}")
+    print(f"    validations overdue right now: {overdue} (the validator takes 100 per 60s tick)")
 
     # Every site that reported, except the two DECLARED/CREATED env reads
     # ([0] compares those against each other). A site that has not
