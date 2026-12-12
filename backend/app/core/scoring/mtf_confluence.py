@@ -27,8 +27,10 @@ import asyncio
 import logging
 import time
 import weakref
+from collections import deque
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from typing import Any
 
 import httpx
@@ -125,6 +127,9 @@ _rate_clients: "weakref.WeakKeyDictionary[Any, Any]" = (
     weakref.WeakKeyDictionary()
 )
 
+# When a client was thrown away as broken; read by healer detector C7.
+_pool_rebuilds: deque[datetime] = deque(maxlen=1000)
+
 
 def get_rate_client() -> Any:
     """The pooled, weight-limited client for MTF klines, per event loop.
@@ -179,6 +184,7 @@ def _discard_rate_client(client: Any) -> None:
     loop = asyncio.get_running_loop()
     if _rate_clients.get(loop) is client:
         del _rate_clients[loop]
+        _pool_rebuilds.append(datetime.now(timezone.utc))
         log.error(
             "mtf_pool_rebuilt: a klines request waited %.1fs for a connection, "
             "which only a leaking pool can cause. The next fetch builds a new "
@@ -186,8 +192,14 @@ def _discard_rate_client(client: Any) -> None:
         )
 
 
+def pool_rebuilds_since(since: datetime) -> int:
+    """How many times the client has been replaced since *since*."""
+    return sum(t >= since for t in _pool_rebuilds)
+
+
 def _reset_rate_client_for_tests() -> None:
     _rate_clients.clear()
+    _pool_rebuilds.clear()
 
 
 async def _get_klines(client: Any, url: str, *, params: dict, timeout: float):

@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 
 import httpx
 
@@ -65,6 +66,13 @@ async def _send_telegram(token: str, chat_id: str, message: str) -> bool:
             resp.status_code, resp.text[:200],
         )
         return False
+    # Telegram's receipt. Searched for, not parsed: the message has gone, and
+    # an error here would make the caller send it again.
+    receipt = re.search(r'"message_id":\s*(\d+)', resp.text)
+    log.info(
+        "alert_routing: telegram delivered message_id=%(message_id)s",
+        {"message_id": receipt[1] if receipt else None},
+    )
     return True
 
 
