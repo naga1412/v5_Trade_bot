@@ -11,13 +11,23 @@ slow day that can be hours. Two earlier signs, either of which pages:
 
 WHERE THE NUMBERS COME FROM
 
-COVERAGE_FLOOR is the 1st percentile of two-hour coverage in ordinary running:
-10 November to 11 December 2026, 550 hours outside an outage, where coverage
-was 100% in 456 of them, 89% at the 5th percentile, 78% at the 1st and 57% at
-worst. It would have caught all 10 outages within two hours, and raised at most
-4 alarms otherwise, all at the 03:00 close that #631 fixes. 50% would not do:
-the worst broken state measured, the client replaced at every close, still
-reads 51%.
+COVERAGE_FLOOR is per lane, each from that lane's own coverage.
+
+15m: 95%. In the lane's first 25 hours (12-11 06:57Z to 12-12 07:47Z, 100
+bars, 47 to 56 pairs each) 97 bars read every vote; the other three read
+98.0%, 99.3% and 85.6% (16:15Z: 6 of 51 pairs unread and 8 more timeframes,
+cleared by the next bar). Over the window the worst was 98.4%. One wholly dead bar of 9 is 88.9%,
+so 95% pages on the first bar a wedge empties, and stays quiet through two
+more bursts like 16:15Z in the same two hours. It does not page on one bad
+bar: that would have paged on 16:15Z, which needed nothing done.
+
+1h: 78%, the 1st percentile of two-hour coverage from 10 November to 11
+December 2026 (550 hours outside an outage; 100% in 456 of them, 89% at the
+5th percentile, 57% at worst). That period had the leak in it: the worst hours
+were all the 03:00 close, so this floor was set to sit below the defect, not
+to catch it. Nothing has been measured on 1h since, so it stays until 1h runs
+again and can be re-read. 50% would not do: the worst broken state measured,
+the client replaced at every close, still reads 51%.
 
 REBUILD_LIMIT: 0 replacements in 1,280 load-test rounds, against one per round
 when the leak is forced.
@@ -43,7 +53,7 @@ from app.ws.lane import live_lane_timeframe
 DETECTOR_NAME: str = "mtf_health"
 
 WINDOW = timedelta(hours=2)
-COVERAGE_FLOOR: float = 0.78
+COVERAGE_FLOOR: dict[str, float] = {"15m": 0.95, "1h": 0.78}
 MIN_BARS: int = 30
 REBUILD_LIMIT: int = 3
 REPEAT_EVERY = timedelta(hours=6)
@@ -122,10 +132,11 @@ async def detect_mtf_health(
 
     drill = DRILL_FILE.exists()
     DRILL_FILE.unlink(missing_ok=True)
+    floor = COVERAGE_FLOOR[live_lane_timeframe()]
     bars, coverage = await _coverage(session_factory, now)
     if bars < MIN_BARS:
         pass  # too little to say it is broken, or that it has recovered
-    elif coverage >= COVERAGE_FLOOR and not drill:
+    elif coverage >= floor and not drill:
         _paged.pop("coverage", None)
     elif drill or _due("coverage", now, 1 - coverage, WORSE_COVERAGE):
         effect = (
@@ -138,7 +149,7 @@ async def detect_mtf_health(
             f"{'DRILL. ' if drill else ''}"
             f"The multi-timeframe check read only {coverage:.0%} of its data "
             f"in the last 2 hours; normal is 100%, and this alarm is at "
-            f"{COVERAGE_FLOOR:.0%}. {effect}",
+            f"{floor:.0%}. {effect}",
             {"coverage": round(coverage, 4), "bars": bars},
         ))
     return found
