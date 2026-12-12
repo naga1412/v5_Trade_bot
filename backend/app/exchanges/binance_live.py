@@ -80,6 +80,23 @@ class PositionState:
     leverage: int
     liquidation_price: float
     unrealized_pnl: float
+    # The price now. ``entry_price`` is where the position was opened and does
+    # not move, so it cannot say how close liquidation is. None when Binance
+    # did not send one: unread, never 0.
+    mark_price: float | None
+
+
+def _position_from_row(row: dict[str, Any]) -> PositionState:
+    mark = row.get("markPrice")
+    return PositionState(
+        symbol=row["symbol"],
+        position_amt=float(row.get("positionAmt") or 0),
+        entry_price=float(row["entryPrice"]),
+        leverage=int(row["leverage"]),
+        liquidation_price=float(row.get("liquidationPrice") or 0),
+        unrealized_pnl=float(row.get("unRealizedProfit") or 0),
+        mark_price=None if mark is None or mark == "" else float(mark),
+    )
 
 
 def _sign(secret: str, query: str) -> str:
@@ -439,17 +456,29 @@ class BinanceLiveClient:
         # Binance returns one row per position-mode (one-way / hedge).
         # Pick the row with non-zero positionAmt; otherwise we're flat.
         for row in rows:
-            amt = float(row.get("positionAmt") or 0)
-            if abs(amt) > 1e-12:
-                return PositionState(
-                    symbol=row["symbol"],
-                    position_amt=amt,
-                    entry_price=float(row["entryPrice"]),
-                    leverage=int(row["leverage"]),
-                    liquidation_price=float(row.get("liquidationPrice") or 0),
-                    unrealized_pnl=float(row.get("unRealizedProfit") or 0),
-                )
+            if abs(float(row.get("positionAmt") or 0)) > 1e-12:
+                return _position_from_row(row)
         return None
+
+    async def list_open_positions(self) -> list[PositionState]:
+        """Every open position on the account, whatever the symbol.
+
+        positionRisk without a symbol returns a row for every pair; the open
+        ones are those with a non-zero positionAmt.
+        """
+        query = _build_signed_query(self._secret, {})
+        r = await self._http.get(
+            f"{self._base}/fapi/v2/positionRisk?{query}",
+            headers=self.headers,
+        )
+        if r.status_code >= 400:
+            raise BinanceLiveError(
+                f"positionRisk(all) {r.status_code}: {r.text[:200]}"
+            )
+        return [
+            _position_from_row(row) for row in r.json()
+            if abs(float(row.get("positionAmt") or 0)) > 1e-12
+        ]
 
     async def close_position(self, *, symbol: str) -> OrderResult:
         """Market-close any open position on the symbol.

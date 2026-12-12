@@ -269,6 +269,77 @@ async def test_get_position_returns_none_when_flat() -> None:
     assert pos is None
 
 
+@pytest.mark.asyncio
+async def test_get_position_reads_the_mark_price() -> None:
+    """entryPrice never moves while the position is open; markPrice does.
+    The liquidation monitor needs the one that moves."""
+    def handler(req: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=[{
+            "symbol": "BTCUSDT", "positionAmt": "0.05",
+            "entryPrice": "80000.0", "markPrice": "75500.5", "leverage": "10",
+            "liquidationPrice": "72500.0", "unRealizedProfit": "-225",
+        }])
+    async with _http_with(handler) as http:
+        c = BinanceLiveClient(api_key="k", api_secret="s", http=http)
+        pos = await c.get_position(symbol="BTCUSDT")
+    assert pos is not None
+    assert pos.mark_price == 75500.5
+    assert pos.entry_price == 80000.0
+
+
+@pytest.mark.asyncio
+async def test_a_missing_mark_price_is_none_not_zero() -> None:
+    def handler(req: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=[{
+            "symbol": "BTCUSDT", "positionAmt": "0.05",
+            "entryPrice": "80000.0", "leverage": "10",
+            "liquidationPrice": "72500.0", "unRealizedProfit": "0",
+        }])
+    async with _http_with(handler) as http:
+        c = BinanceLiveClient(api_key="k", api_secret="s", http=http)
+        pos = await c.get_position(symbol="BTCUSDT")
+    assert pos is not None
+    assert pos.mark_price is None
+
+
+def _risk_row(symbol: str, amt: str) -> dict:
+    return {
+        "symbol": symbol, "positionAmt": amt, "entryPrice": "1.0",
+        "markPrice": "1.0", "leverage": "5", "liquidationPrice": "0.5",
+        "unRealizedProfit": "0",
+    }
+
+
+@pytest.mark.asyncio
+async def test_list_open_positions_sees_every_pair_not_just_btc_and_eth() -> None:
+    seen: list[httpx.Request] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        seen.append(req)
+        return httpx.Response(200, json=[
+            _risk_row("BTCUSDT", "0.01"), _risk_row("ETHUSDT", "0"),
+            _risk_row("SOLUSDT", "-3"), _risk_row("1000PEPEUSDT", "12000"),
+        ])
+    async with _http_with(handler) as http:
+        c = BinanceLiveClient(api_key="k", api_secret="s", http=http)
+        got = await c.list_open_positions()
+    assert [(p.symbol, p.position_amt) for p in got] == [
+        ("BTCUSDT", 0.01), ("SOLUSDT", -3.0), ("1000PEPEUSDT", 12000.0),
+    ]
+    assert "/fapi/v2/positionRisk" in str(seen[0].url)
+    assert "symbol" not in seen[0].url.params
+
+
+@pytest.mark.asyncio
+async def test_list_open_positions_raises_when_binance_refuses() -> None:
+    def handler(req: httpx.Request) -> httpx.Response:
+        return httpx.Response(503, json={"msg": "busy"})
+    async with _http_with(handler) as http:
+        c = BinanceLiveClient(api_key="k", api_secret="s", http=http)
+        with pytest.raises(BinanceLiveError):
+            await c.list_open_positions()
+
+
 # ---- close_position ------------------------------------------------------
 
 
