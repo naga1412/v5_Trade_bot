@@ -17,6 +17,7 @@ from scripts.lane_readback import (
     bars_behind,
     bars_due,
     c3_predates_fleet,
+    c3_reading,
     established_to,
     fetch_log_summary,
     flip_bar,
@@ -536,3 +537,54 @@ def test_the_race_excuse_never_covers_what_it_cannot_read() -> None:
     assert c3_predates_fleet("garbage", snap) is False
     assert c3_predates_fleet("2026-12-11T07:48:04", snap) is False
     assert c3_predates_fleet("2026-12-11T07:48:04+00:00", None) is False
+
+
+# --- [4]: one reason per state (2026-12-12) ----------------------------------
+# At 09:3xZ 12-12 the probe printed "inside its 1200s boot grace" while its own
+# heartbeat line said suppressed=False, evaluated=50. C3 had looked at
+# 09:24:57Z; the fleet snapshot was written at 09:26:09Z. That is the race
+# c3_predates_fleet excuses, and it was being reported as a different state.
+_SNAP = datetime(2026, 12, 12, 9, 26, 9, tzinfo=timezone.utc)
+
+
+def _c3(**kw: object) -> dict:
+    v: dict = {"lane": "15m", "suppressed": False, "boot_grace_s": 1200, "expected": 50,
+               "expected_timeframes": ["15m"], "evaluated_at": "2026-12-12T09:24:57+00:00"}
+    v.update(kw)
+    return v
+
+
+def test_a_C3_that_looked_before_the_snapshot_is_NOT_called_boot_grace() -> None:
+    match, label, line = c3_reading(_c3(), 47, _SNAP)
+    assert match is None
+    assert "boot grace" not in label and "boot grace" not in line
+    assert "before the newest fleet snapshot" in label
+    assert "09:24:57" in line and "09:26:09" in line
+
+
+def test_boot_grace_is_still_called_boot_grace() -> None:
+    match, label, line = c3_reading(_c3(suppressed=True, expected=None), 47, _SNAP)
+    assert match is None
+    assert label == "in boot grace"
+    assert "1200s boot grace" in line
+
+
+def test_a_view_newer_than_the_snapshot_is_compared() -> None:
+    after = "2026-12-12T09:29:57+00:00"
+    assert c3_reading(_c3(evaluated_at=after, expected=47), 47, _SNAP)[:2] == (True, "MATCH")
+    assert c3_reading(_c3(evaluated_at=after, expected=50), 47, _SNAP)[:2] == (False, "MISMATCH")
+    wrong_tf = _c3(evaluated_at=after, expected=47, expected_timeframes=["1h"])
+    assert c3_reading(wrong_tf, 47, _SNAP)[:2] == (False, "MISMATCH")
+
+
+def test_boot_grace_wins_over_the_race_when_both_hold() -> None:
+    """Suppressed means C3 computed nothing, whatever the timestamps say."""
+    assert c3_reading(_c3(suppressed=True), 47, _SNAP)[1] == "in boot grace"
+
+
+def test_section_4_and_the_summary_row_both_take_their_words_from_c3_reading() -> None:
+    src = Path(lane_readback.__file__).read_text(encoding="utf-8")
+    body = src[src.index("async def main"):]
+    assert "c3_reading(" in body
+    assert "'in boot grace' if c3_match is None" not in body
+    assert "inside its {c3v.get('boot_grace_s')}s boot grace" not in body

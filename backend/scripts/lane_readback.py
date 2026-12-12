@@ -507,6 +507,32 @@ def c3_predates_fleet(evaluated_at: object, snapshot_at: datetime | None) -> boo
     return seen.tzinfo is not None and seen < snapshot_at
 
 
+
+def c3_reading(c3v: dict, independent: int, snapshot_at: datetime | None) -> tuple[bool | None, str, str]:
+    """(match, label, section-[4] line) for C3's own heartbeat view.
+
+    Three states, three words. Suppressed: C3 is in its boot grace and computed
+    nothing. Looked before the newest fleet snapshot: the race c3_predates_fleet
+    excuses, which clears on C3's next 5-minute tick. Otherwise its expected set
+    is compared with the independent count. Calling the race "boot grace" made
+    the probe contradict its own heartbeat line (2026-12-12 09:3xZ).
+    """
+    lane, expected = c3v.get("lane"), c3v.get("expected")
+    if c3v.get("suppressed"):
+        return (None, "in boot grace",
+                f"RUNNING C3: lane {lane}, inside its {c3v.get('boot_grace_s')}s boot grace -- "
+                "no expected set computed yet (not a mismatch)")
+    if c3_predates_fleet(c3v.get("evaluated_at"), snapshot_at):
+        snap = snapshot_at.isoformat() if snapshot_at is not None else None
+        return (None, "looked before the newest fleet snapshot",
+                f"RUNNING C3: lane {lane}, expected {expected} as of {c3v.get('evaluated_at')}, BEFORE "
+                f"the fleet snapshot of {snap} -- not comparable until its next 5-minute tick "
+                "(not a mismatch)")
+    match = expected == independent and c3v.get("expected_timeframes") == [lane]
+    label = "MATCH" if match else "MISMATCH"
+    return (match, label,
+            f"RUNNING C3: lane {lane}, expected {expected} on {c3v.get('expected_timeframes')} -> {label}")
+
 def parse_env_lines(text: str | None) -> dict[str, str] | None:
     """KEY=VALUE lines; None when the workflow did not pass the block at all.
 
@@ -752,14 +778,10 @@ async def main() -> int:
         c3_lane = None if c3v is None else c3v.get("lane")
         c3_expected = None if c3v is None else c3v.get("expected")
         c3_match: bool | None = None
-        c3_stale_view = c3_predates_fleet(None if c3v is None else c3v.get("evaluated_at"), snap_at)
-        if c3v is not None and not c3v.get("suppressed") and not c3_stale_view:
-            c3_match = c3_expected == independent and c3v.get("expected_timeframes") == [c3_lane]
-            print(f"    RUNNING C3: lane {c3_lane}, expected {c3_expected} on "
-                  f"{c3v.get('expected_timeframes')} -> {'MATCH' if c3_match else 'MISMATCH'}")
-        elif c3v is not None:
-            print(f"    RUNNING C3: lane {c3_lane}, inside its {c3v.get('boot_grace_s')}s boot grace -- "
-                  "no expected set computed yet (not a mismatch)")
+        c3_label = "no heartbeat view"
+        if c3v is not None:
+            c3_match, c3_label, c3_line = c3_reading(c3v, independent, snap_at)
+            print(f"    {c3_line}")
         from app.healer import detectors
 
         fresh_tf = detectors._c3_lane_timeframe()
@@ -1034,7 +1056,7 @@ async def main() -> int:
         ("healer C3", "its own heartbeat view" if c3v is not None else "fresh interpreter (fallback)",
          c3_lane, f"expected {c3_expected if c3v is not None else len(fresh_expected)}",
          f"independent {independent}: "
-         f"{'MATCH' if c3_match else ('in boot grace' if c3_match is None else 'MISMATCH')}"),
+         f"{'MATCH' if c3_match else (c3_label if c3_match is None else 'MISMATCH')}"),
     ]
     for site, via, lane, agg, excl in rows:
         print(f"    {_flag(lane, target)} {site:18s} {via:34s} lane={str(lane):7s} {agg:34s} {excl}")
