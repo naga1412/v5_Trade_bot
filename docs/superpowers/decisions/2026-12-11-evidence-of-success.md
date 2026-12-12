@@ -1,0 +1,111 @@
+# Evidence of success
+
+**Status: standing rules, set by the operator on 2026-12-11.**
+
+## Rule 1
+
+> **Evidence of success must measure the goal state, never the attempt and
+> never the absence of a complaint.**
+
+"I restarted it" is an attempt. "Nothing alerted" is an absence. Neither says
+the thing works. For an alarm this means:
+
+- Only seeing the thing working again clears or lowers it. A restart does not.
+- A reading that could not be taken is its own answer. It is not zero, not
+  "ok", and not agreement.
+- A check that crashed did not find nothing.
+
+## Rule 2
+
+> **A drill or probe must assert its own preconditions obtained before
+> interpreting its result.**
+
+The C7 drill on 11 December meant to lose a third of its reads. It also asked
+Binance for `AAVE/USDT`, which Binance refuses, so more were lost than it
+meant. Every step but the last still passed. Checking that some reads worked
+would not have caught it: check that the condition you created is the one you
+got.
+
+## How the mistake looks
+
+| Where | What it took as success | What was true |
+|---|---|---|
+| Watchdog | it restarted the worker | the alarm was lowered to a tier nobody receives |
+| Fleet refresh | the run had started | every run could fail, and the error count reset each time |
+| Healer C1 to C6 | no findings | the check had crashed |
+| Healer C3 | no alarm | read as spare capacity |
+| L2 lookup | a score of 50 came back | the lookup missed, and 50 is the default |
+| MTF check | no timeframe objected | none had been read |
+| Disk watchdog | already alerted | nobody had dealt with it, and the disk reached 98% |
+| Watchdog "self-heal succeeded" | the alert stopped appearing | also what an unreadable disk looks like |
+| `docker compose restart` | the command succeeded | the new setting was not loaded |
+| `docker compose ps` | the uptime was recent | says nothing about which setting is live |
+| Exchange sync | four of five exchanges said ok | Bybit has saved nothing since May |
+| Adapters page | "Healthy" for all five | no adapter has a health check |
+| MTF pre-warm | "completed" | 0 of 30 loaded |
+| Liquidation monitor | "buffer healthy" | it compares the entry price with itself |
+
+## Still broken, 11 December 2026
+
+PR #635 fixes the first three rows above and the nightly audit-chain check.
+#629 fixes the brain cron. The rest of this list has no fix yet.
+
+**Money:**
+
+- `liquidation_monitor.py`: `get_position` returns Binance's `entryPrice` and
+  the monitor uses it as the current price, so the distance to liquidation
+  never shrinks. It cannot warn and cannot auto-close. Its tests pass a moved
+  "entry price" that Binance would never send. A failed check or auto-close
+  (`action="error"`) is also dropped without a log line.
+- `test-trade-live-close-all`: the emergency close covers BTC and ETH only, and
+  its exit code is `0 if closed >= 0`, so it cannot fail.
+- `live_exit_monitor.py`: an error on one position is logged, then the
+  heartbeat says ok.
+- `evaluate_auto_demote` (audit chain broken: go manual and freeze) has no
+  caller. Wiring it up today would freeze trading at once, because four chains
+  have been broken since May.
+- `telegram_polling.py`: says ok while Telegram refuses it, so a tap on
+  Approve may never arrive.
+
+**Workers:** `futures_poll` counts a runner that returned as recovered, and
+leaves dead ones out of its coverage count. The keepalives call a task that is
+alive a task that is producing. `health_pinger` reports adapters nobody checked.
+
+**Healer:** C2 is silent below 30 predictions. C5 reports a regression once.
+
+**Host (`scripts/watchdog.sh`):**
+
+- An alert is remembered by its first word. Once "backend RestartCount" has
+  fired, "backend container missing" is never sent.
+- The alert is remembered before it is sent, and nothing checks that it was.
+- "Self-heal succeeded" is sent whenever an alert stops appearing.
+- An unreadable disk, memory or database reading is silent. The backup check
+  looks at the newest file's date, not whether it can be restored.
+
+**Backups:** `backup.sh` sends ✅ with no off-site copy made.
+
+## Audit of rule 2, 11 December 2026
+
+The test: could it look clean and exit green when what it assumed was not
+true? Of the 97 ops probes, **27 fail**, 39 pass, and 31 print rows without
+interpreting them.
+
+| Kind | Probes that fail |
+|---|---|
+| Trading | `test-trade-live-close-all`, `test-trade-close-all`, `test-trade-open`, `enable-live-telegram-approve`, `disable-live-telegram-approve` |
+| Health | `errors`, `health-summary`, `staging-verify`, `ws-probe`, `regime-live-check`, `system-truth`, `check-events`, `audit-replay-verify`, `live-gate-block-audit`, `signal-lookup` |
+| Brain | `brain-cron-trigger`, `brain-activate`, `brain-reeval-checkpoints`, `brain-nan-stablecoin-repro`, `brain-nan-warmstart-repro`, `brain-offline-eval` |
+| Analysis | `stats`, `shadow-debug`, `stablecoin-hygiene`, `mfe-mae-curve`, `top-decile-anomaly`, `send-test-cohort-cards` |
+
+Healer checks: C7 and C8 pass, C1 to C6 fail until #635 is deployed (C2 still
+fails after it). Host watchdog: 6 of 9 fail.
+
+How some of them fail, as a guide to what to look for:
+
+- `disable-live-telegram-approve` prints "Reverted" without reading the running
+  backend.
+- `health-summary` runs the watchdog in a new process, which cannot know a
+  worker's error count.
+- `signal-lookup` searches for `TRXUSDT`; the table stores `TRX/USDT`.
+- `brain-cron-trigger` looks for a log line that nothing writes.
+- `top-decile-anomaly` reports a parse failure as "no data".
