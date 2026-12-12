@@ -45,8 +45,11 @@ got.
 | MTF pre-warm | "completed" | 0 of 30 loaded |
 | Liquidation monitor | "buffer healthy" | it compares the entry price with itself |
 | Nightly audit-chain check | sent a critical alert | it went to an email address nobody set up; it fired every night from 8 May (1,462 alerts over 218 nights) and every one was false |
+| CI on PR #634 | no failing check | no check had run. GitHub kept a stale "conflicting" flag after the branch was updated and moved to main, and it runs no pull-request checks on a PR it thinks conflicts. Main was already in the branch, so nothing conflicted (12 December) |
 
 **The largest single instance is the healer.** C1 to C6 are 6 for 6 on rule 1: a check that crashed reported no findings, and no findings is also what healthy looks like. So every "healthy" reading the healer ever produced was unverified. That does not make them false. It means none of them can be told apart from a crash. #635 makes a crash page.
+
+**The same mistake one layer up: CI.** "No checks reported" on a PR looks like "nothing failed". On 12 December #634 showed exactly that for its new head, because GitHub's mergeability flag was stale and it starts no `pull_request` run on a PR it thinks conflicts. A PR is green only when a run on its **head commit** has finished and passed. A missing run is not a pass. #634 needs one before it merges after Monday.
 
 **The audit-chain alarm could not tell a break from its own blind spot.** The nightly check hashes JSON columns as Postgres returns them, and JSONB reorders keys. So it could never reproduce a row with a JSON column, and it reported a break every night. A real break would have looked the same. On 12 December all 293,661 chained rows were re-derived the way they were written: every row reproduces, from 7 May (brain_decisions from 19 July), with no broken link. That reading has limits. Nothing outside the database anchors the chain, so a full rewrite by someone with database access is not excluded. Unhashed columns (`mtf_agreement`, `p_win`, `symbol_source` and others) are not covered. `prediction_validations` and `dispatch_decisions` are not chained. Intact is not the same as true, so 480 shadow trades (every 22nd id) were also checked against Binance candles. 479 match on entry, exit bar and exit reason. The other one (id 7993, TSLAB/USDT 15m) closed one bar after the first touch.
 
