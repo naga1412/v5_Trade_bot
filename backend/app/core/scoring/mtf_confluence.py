@@ -27,6 +27,7 @@ import asyncio
 import logging
 import time
 import weakref
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -93,6 +94,14 @@ ADX_TREND_FLOOR: float = 20.0  # ADX < floor → no trending signal → vote=0
 # would make a narrow operational fix into a scoring change.
 _SHARED_POOL_MAX_CONNECTIONS = 20
 _SHARED_POOL_MAX_KEEPALIVE = 10
+# THE POOL MUST NEVER QUEUE (2026-12-11). A candle close fires 140-280
+# requests at these 20 connections. Queued inside httpcore 1.0.9, some hit
+# the pool timeout; one that times out just as the pool hands it a new
+# connection leaves that connection in the pool for ever -- never connected,
+# so never idle, closed or expired. Twenty of those and every MTF fetch
+# raises PoolTimeout until the process restarts: hours to days with no MTF
+# check on any card. So `get_rate_client` caps the requests in flight at the
+# pool size and the waiting happens outside httpcore, with no timeout.
 
 # KEYED BY EVENT LOOP, not by process. An httpx.AsyncClient keeps
 # connections bound to the loop that opened them, so reusing one client
@@ -149,9 +158,32 @@ def get_rate_client() -> Any:
             endpoint_weights={"klines": 2},
             sync_header="X-MBX-USED-WEIGHT-1M",
             sync_capacity=1200.0,
+            max_concurrency=_SHARED_POOL_MAX_CONNECTIONS,
         )
         _rate_clients[loop] = client
     return client
+
+
+def _discard_rate_client(client: Any) -> None:
+    """Drop *client* after a PoolTimeout, so the next call builds a new one.
+
+    With requests in flight capped at the pool size, no request can wait for
+    a connection unless connections have been lost, so a PoolTimeout means
+    this pool is broken and will stay broken. The identity check matters: a
+    wedge fails dozens of requests at once and only the first may discard,
+    or the rest would throw away the healthy replacement.
+
+    The old client is not closed, because other fetches may still be using
+    it; its sockets go with it when the last of them returns.
+    """
+    loop = asyncio.get_running_loop()
+    if _rate_clients.get(loop) is client:
+        del _rate_clients[loop]
+        log.error(
+            "mtf_pool_rebuilt: a klines request waited %.1fs for a connection, "
+            "which only a leaking pool can cause. The next fetch builds a new "
+            "client.", TF_FETCH_TIMEOUT_S,
+        )
 
 
 def _reset_rate_client_for_tests() -> None:
@@ -187,7 +219,8 @@ class MtfConfluence:
       dominant_tf: TF with highest |vote × ADX| across all 6; None if all
                    six TFs voted 0 (no trending TF).
       directions:  per-TF vote map { "5m": +1, "15m": -1, "1h": 0, ... } —
-                   always populated fully even for NEUTRAL signals.
+                   every TF that was READ, even for NEUTRAL signals. A TF
+                   whose fetch failed is absent, not 0.
       adx_by_tf:   per-TF ADX(14) magnitude {"5m": 18.3, "1h": 31.2, ...}.
                    Computed alongside the EMA cross vote; surfaced so the
                    entry-quality gate can apply a global ADX threshold on
@@ -410,9 +443,9 @@ def get_fetch_failure_detail() -> dict[tuple[str, str, str], int]:
 def get_fetch_failure_counts() -> dict[str, int]:
     """Per-symbol MTF kline-fetch failures since process start.
 
-    A symbol appearing here at all means its MTF vote has been degraded to
-    zero-agreement at least once; a count that tracks the number of scoring
-    cycles means it is degraded permanently, not intermittently.
+    A symbol appearing here at all has had a timeframe go unread at least
+    once; a count that tracks the number of scoring cycles means it is
+    unreadable permanently, not intermittently.
     """
     return dict(_fetch_failures)
 
@@ -430,8 +463,8 @@ def _resolve_symbol_url(symbol: str, tfs: tuple[str, ...] = TIMEFRAMES) -> str |
     For a futures-only contract that request can only ever 400: the
     prod counter recorded 3,387 of them over 47 cycles, 96.50% of all
     MTF fetch failures, across 23 symbols failing 6 of 6 timeframes.
-    Each one became a zero-agreement vote through the fail-open path
-    below, indistinguishable from genuine timeframe disagreement.
+    Each one became a zero-agreement vote, indistinguishable from genuine
+    timeframe disagreement (failed timeframes did vote 0 until 2026-12-11).
 
     ON THE 1000x NAMING, because the next reader will otherwise add a
     mapping that must not exist. Binance lists some perpetuals at 1000x
@@ -447,12 +480,11 @@ def _resolve_symbol_url(symbol: str, tfs: tuple[str, ...] = TIMEFRAMES) -> str |
     bars for a DIFFERENT, 1000x-rescaled instrument -- numerically
     offset, and on a market we are not trading. Do not add a mapping.
 
-    Returns None rather than raising, because the whole fetch path here
-    is fail-open by an operator-locked contract (see `_fetch_one_tf`).
+    Returns None rather than raising, because no fetch here may break a
+    prediction (see `_fetch_one_tf`).
     But it returns None *having recorded one failure per timeframe*
     under the kind `UnresolvedMarket`, so an unplaceable symbol is
-    visible in the same counter series as a 400 or a timeout. Silent
-    fail-open is the defect regardless of which value is correct.
+    visible in the same counter series as a 400 or a timeout.
     """
     from app.data.bar_fetch import UnresolvedMarket, resolve_klines_url_for_symbol
 
@@ -468,7 +500,7 @@ def _resolve_symbol_url(symbol: str, tfs: tuple[str, ...] = TIMEFRAMES) -> str |
         # both are already counted above.
         log.warning(
             "mtf_resolve_failed: symbol=%s -- no endpoint from positive "
-            "listing membership, scoring %d timeframes as zero-agreement. "
+            "listing membership, leaving %d timeframes unread. "
             "NOT defaulting to spot: that default is defect (a). %s",
             symbol, len(tfs), exc,
         )
@@ -515,9 +547,9 @@ async def _fetch_one_tf(
 ) -> list[list[Any]] | None:
     """Fetch klines for one TF; cache-hit returns immediately (no I/O).
 
-    On HTTP failure or timeout, returns None — caller treats as a
-    zero-vote degradation per the fail-open contract.
-    Per-TF timeout: TF_FETCH_TIMEOUT_S (2.0s) — operator-locked.
+    On HTTP failure or timeout, returns None: this timeframe is UNREAD.
+    Per-TF timeout: TF_FETCH_TIMEOUT_S (2.0s) — operator-locked. It covers
+    the request, not the wait for a free slot before it.
 
     `url` IS REQUIRED AND KEYWORD-ONLY, with no default. A default would
     be a spot URL, which is defect (a) re-entering through its own fix --
@@ -542,27 +574,30 @@ async def _fetch_one_tf(
         klines: list[list[Any]] = resp.json()
     except (httpx.HTTPError, httpx.TimeoutException) as exc:
         _record_fetch_failure(symbol, tf, exc)
-        # ERROR, not WARNING, and counted. This is a FAIL-OPEN path: the
-        # caller turns None into a zero-vote degradation, so a symbol whose
-        # fetch always fails scores as though no higher timeframe agreed
-        # with it -- indistinguishable from genuine disagreement. For the
-        # futures_poll cohort that is not intermittent, it is permanent:
-        # those symbols have no spot pair, so this spot URL can never
-        # return bars for them (FU-53, same class as #539).
-        #
-        # Fail-open-silently is the defect regardless of what the correct
-        # value turns out to be, which is why the severity and the counter
-        # ship now while the routing fix waits to be measured.
+        if isinstance(exc, httpx.PoolTimeout):
+            _discard_rate_client(http)
+        # ERROR, not WARNING, and counted: an unread timeframe can hold a
+        # live card back (dispatcher._apply_mtf_gate), and a symbol whose
+        # fetch ALWAYS fails would be held for good.
         log.error(
             "mtf_kline_fetch_failed: symbol=%s tf=%s failures_for_symbol=%d "
-            "-- FAIL-OPEN, this symbol scores as zero-agreement for this tf: "
-            "%s",
+            "-- UNREAD, this tf does not vote and may hold the card: %s",
             symbol, tf, _fetch_failures.get(symbol, 0), exc,
         )
         return None
 
     cache_set(symbol, tf, klines)
     return klines
+
+
+def unread_timeframes(directions: Mapping[str, int] | None) -> tuple[str, ...]:
+    """The timeframes a vote map is missing, in TIMEFRAMES order.
+
+    Missing means the fetch failed: a timeframe that was read and had no
+    opinion is present with a 0. None (nothing read at all) misses all six.
+    """
+    read = directions or {}
+    return tuple(tf for tf in TIMEFRAMES if tf not in read)
 
 
 def _compute_agreement_and_dominant(
@@ -611,9 +646,11 @@ async def compute_mtf_confluence(
 
     Operator-locked concurrency contract:
       - asyncio.gather(return_exceptions=True) — no per-TF crash propagates
-      - Each per-TF failure (exception OR None) → (0, 0.0) vote
+      - A failed TF (exception OR None) is LEFT OUT of `directions` and
+        `adx_by_tf`. It used to be recorded as a 0 vote, which every reader
+        took for "this timeframe disagrees" (see `unread_timeframes`).
       - Returns None ONLY if ALL 6 TFs failed
-      - Otherwise returns a partial result (failed TFs recorded as 0 votes)
+      - Otherwise returns a partial result
     """
     # Never closed: the shared client is process-wide, and an injected
     # one belongs to the caller. Closing either is what produced the
@@ -639,15 +676,12 @@ async def compute_mtf_confluence(
             await http.aclose()
 
     tf_data: dict[str, tuple[int, float]] = {}
-    failures = 0
     for tf, klines_or_exc in zip(TIMEFRAMES, results, strict=True):
         if isinstance(klines_or_exc, BaseException) or klines_or_exc is None:
-            tf_data[tf] = (0, 0.0)
-            failures += 1
             continue
         tf_data[tf] = _vote_for_tf(klines_or_exc)
 
-    if failures == len(TIMEFRAMES):
+    if not tf_data:
         log.warning("mtf_confluence: all 6 TFs failed for %s — returning None", symbol)
         return None
 
@@ -779,38 +813,33 @@ async def run_mtf_cache_refresh_loop(
     from app.ops.heartbeat import record_heartbeat
 
     log.info("mtf_cache_refresh: starting (interval=%ds)", interval_s)
-    # Never closed: the shared client is process-wide, and an injected
-    # one belongs to the caller. Closing either is what produced the
-    # per-call socket churn.
-    own_http = False
-    http = _http if _http is not None else get_rate_client()
-    try:
-        while True:
-            await record_heartbeat(
-                session_factory,
-                WORKER_NAME_REFRESH,
-                status="ok",
-                details={"cache_entries": len(_KLINE_CACHE)},
-            )
-            await asyncio.sleep(interval_s)
-            due = _entries_due_for_refresh(expiry_threshold_pct=expiry_threshold_pct)
-            if not due:
-                continue
-            log.info("mtf_cache_refresh: tick — refreshing %d entries", len(due))
-            # `due` is (symbol, timeframe) pairs, so resolve per DISTINCT
-            # symbol and reuse. Resolving per pair would count an
-            # unplaceable symbol once per due timeframe AND once per
-            # timeframe inside the resolver, inflating the counter by up
-            # to 6x for a symbol that is merely new.
-            resolved = _resolve_urls_for_due(due)
-            await asyncio.gather(
-                *[_fetch_one_tf(http, sym, tf, url=resolved[sym])
-                  for sym, tf in due if sym in resolved],
-                return_exceptions=True,
-            )
-    finally:
-        if own_http:
-            await http.aclose()
+    while True:
+        await record_heartbeat(
+            session_factory,
+            WORKER_NAME_REFRESH,
+            status="ok",
+            details={"cache_entries": len(_KLINE_CACHE)},
+        )
+        await asyncio.sleep(interval_s)
+        due = _entries_due_for_refresh(expiry_threshold_pct=expiry_threshold_pct)
+        if not due:
+            continue
+        log.info("mtf_cache_refresh: tick — refreshing %d entries", len(due))
+        # `due` is (symbol, timeframe) pairs, so resolve per DISTINCT
+        # symbol and reuse. Resolving per pair would count an
+        # unplaceable symbol once per due timeframe AND once per
+        # timeframe inside the resolver, inflating the counter by up
+        # to 6x for a symbol that is merely new.
+        resolved = _resolve_urls_for_due(due)
+        # Fetched EVERY tick: this loop outlives any one client, and one
+        # fetched at start-up would be the wedged one for ever. Never
+        # closed, shared or injected -- closing it is the socket churn.
+        http = _http if _http is not None else get_rate_client()
+        await asyncio.gather(
+            *[_fetch_one_tf(http, sym, tf, url=resolved[sym])
+              for sym, tf in due if sym in resolved],
+            return_exceptions=True,
+        )
 
 
 # ---------------------------------------------------------------------------

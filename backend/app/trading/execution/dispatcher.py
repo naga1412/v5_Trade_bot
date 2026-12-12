@@ -44,6 +44,8 @@ import sqlalchemy as sa
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.config import Settings
+from app.core.gates.entry_quality import dominant_tf_adx
+from app.core.scoring.mtf_confluence import TIMEFRAMES, unread_timeframes
 from app.db.audit import insert_with_chain
 from app.db.payload_builders import build_live_trade_payload
 from app.exchanges.binance_filters import (
@@ -114,6 +116,10 @@ class SignalProposal:
     mtf_agreement: int | None = None
     mtf_dominant_tf: str | None = None
     mtf_directions: dict[str, int] | None = None
+    # True when a prediction is behind this proposal, so six timeframes
+    # should have been read and any missing one is a failure. False for
+    # proposals that never ask for an MTF read (admin_test_trade).
+    mtf_expected: bool = False
     # PR-strategy-1: aggregator's final signed score (`pred.final.score`)
     # threaded through `proposal_from_prediction`. The dispatcher's
     # entry-quality gate reads this directly. None when the caller
@@ -151,6 +157,11 @@ class SignalProposal:
     spread_bps: float | None = None
     depth_0_5pct_usdt: float | None = None
 
+    @property
+    def mtf_unread(self) -> tuple[str, ...]:
+        """Timeframes the MTF check should have read and did not."""
+        return unread_timeframes(self.mtf_directions) if self.mtf_expected else ()
+
 
 @dataclass(frozen=True)
 class UserContext:
@@ -182,6 +193,9 @@ DispatchOutcome = Literal[
     # PR2 additions — MTF gate + SHORT safety branches
     "blocked_mtf_low_agreement",
     "blocked_mtf_higher_tf_veto",
+    # 2026-12-11: too few timeframes could be read to say whether the card
+    # passes the MTF check. A data failure, not a judgement on the signal.
+    "blocked_mtf_unread",
     "blocked_short_high_borrow",
     # PR10 additions — symbol allowlist
     "blocked_stablecoin",
@@ -262,28 +276,30 @@ def _apply_mtf_gate(
     Returns a `DispatchResult(outcome="blocked_mtf_*")` to abort dispatch
     or `None` to fall through.
 
-    Fail-open contract (spec §4.2 + R6):
-      - `mtf_agreement is None` → PASS. PR1 MTF compute returns None on
-        cold cache / fetch failure; we must never poison dispatch on
-        missing signal data.
-      - `MTF_MIN_AGREEMENT_1H=0` → PASS for every agreement value. This is
-        the single-env-var rollback path (spec §8).
-      - `mtf_directions is None` → veto cannot evaluate → PASS.
+    A timeframe that could not be read is unknown, so the answer is the one
+    all six would have given, or a hold (`MTF_UNREAD_BLOCKS`, 2026-12-11).
+    This replaces the fail-open contract of spec §4.2 + R6, under which a
+    total outage passed every card and a dead timeframe counted as one that
+    disagreed. `mtf_agreement is None` still passes when no MTF read was
+    ever expected (`SignalProposal.mtf_expected`).
+
+    `MTF_MIN_AGREEMENT_1H=0` → PASS for every agreement value, the
+    single-env-var rollback path (spec §8). It does not switch off the
+    veto, so an unread 1d/1w can still hold a card under it.
 
     The function is pure: no mutation of `proposal`, no DB I/O, no module-
     level state reads. `settings` MUST be passed in (not read via
     `get_settings()`) so env-var overrides take effect at request time.
     """
-    if (
-        proposal.mtf_agreement is not None
-        and proposal.mtf_agreement < settings.MTF_MIN_AGREEMENT_1H
-    ):
+    minimum = settings.MTF_MIN_AGREEMENT_1H
+    unread = proposal.mtf_unread if settings.MTF_UNREAD_BLOCKS else ()
+    agreement = proposal.mtf_agreement
+    if agreement is not None and agreement + len(unread) < minimum:
+        missing = f" even with {', '.join(unread)} unread" if unread else ""
         return DispatchResult(
             outcome="blocked_mtf_low_agreement",
-            detail=(
-                f"mtf_agreement={proposal.mtf_agreement} < "
-                f"MTF_MIN_AGREEMENT_1H={settings.MTF_MIN_AGREEMENT_1H}"
-            ),
+            detail=f"mtf_agreement={agreement} < "
+                   f"MTF_MIN_AGREEMENT_1H={minimum}{missing}",
         )
 
     if settings.MTF_HIGHER_TF_VETO and proposal.mtf_directions is not None:
@@ -300,7 +316,46 @@ def _apply_mtf_gate(
                 detail="1d and 1w both opposite SHORT (positive)",
             )
 
+    if unread:
+        undecided = _undecided_without(unread, proposal, settings, agreement or 0)
+        if undecided:
+            return DispatchResult(
+                outcome="blocked_mtf_unread",
+                detail=f"{len(unread)} of {len(TIMEFRAMES)} timeframes unread "
+                       f"({', '.join(unread)}); cannot decide "
+                       f"{' or '.join(undecided)}",
+            )
+
     return None
+
+
+def _undecided_without(
+    unread: tuple[str, ...], proposal: SignalProposal, settings: Settings,
+    agreement: int,
+) -> list[str]:
+    """Which MTF checks the unread timeframes could still turn to a block.
+
+    Called only once nothing already read blocks the card, so each check
+    below is asking one thing: could the missing part fail it?
+    """
+    undecided = []
+    if agreement < settings.MTF_MIN_AGREEMENT_1H:
+        undecided.append(
+            f"agreement ({agreement} so far, needs {settings.MTF_MIN_AGREEMENT_1H})"
+        )
+    if settings.MTF_HIGHER_TF_VETO:
+        against = -1 if proposal.direction == "LONG" else 1
+        read = proposal.mtf_directions or {}
+        # Unread counts as against: the veto is still open if 1d and 1w
+        # could BOTH turn out that way. (Both read and against has already
+        # returned.)
+        if all(read.get(tf, against) == against for tf in ("1d", "1w")):
+            undecided.append("the 1d/1w veto")
+    if settings.ADX_GATE_ENABLED:
+        adx = dominant_tf_adx(proposal)
+        if adx is None or adx < settings.MIN_ADX_TREND_STRENGTH:
+            undecided.append("trend strength")
+    return undecided
 
 
 # ---------------------------------------------------------------------------
