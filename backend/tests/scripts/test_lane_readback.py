@@ -56,11 +56,32 @@ def test_percentile_is_postgres_percentile_cont() -> None:
     assert percentile([], 0.5) is None
 
 
-def test_window_A_fires_ABOVE_40_not_at_it() -> None:
-    """"> 40 cards/day" is the operator's wording: 40 does not fire, 41 does."""
+def test_looks_ABOVE_40_not_at_it() -> None:
+    """"> 40 cards/day" is the operator's wording: 40 does not, 41 does."""
     forty = [_at(1 + i * 0.1) for i in range(40)]
-    assert volume_trigger(forty, FLIP, _at(30))["fired_a"] is False
-    assert volume_trigger(forty + [_at(5)], FLIP, _at(30))["fired_a"] is True
+    assert volume_trigger(forty, FLIP, _at(30))["look"] is False
+    assert volume_trigger(forty + [_at(5)], FLIP, _at(30))["look"] is True
+
+
+def test_goes_on_watching_after_the_flips_own_day() -> None:
+    """It used to stop for good 24 hours after the flip."""
+    day_four = [_at(96 + i * 0.1) for i in range(41)]
+    vt = volume_trigger(day_four, FLIP, _at(101))
+    assert (vt["window_a"], vt["last_24h"], vt["look"]) == (0, 41, True)
+    assert volume_trigger(day_four, FLIP, _at(125))["look"] is False
+
+
+def test_cards_from_before_the_flip_never_count() -> None:
+    before = [_at(-i * 0.1) for i in range(41)]
+    assert volume_trigger(before, FLIP, _at(1))["look"] is False
+
+
+def test_volume_alone_never_recommends_a_revert() -> None:
+    """Amendment D: 40 a day is ordinary once the regime gate lifts."""
+    src = Path(lane_readback.__file__).read_text(encoding="utf8")
+    said = src[src.index('if vt["look"]:'):src.index("if med is not None and med >")]
+    assert "UNRESOLVED, not a revert signal" in said
+    assert "RECOMMEND" not in said
 
 
 def test_window_B_catches_the_rate_DEDUP_CARRYOVER_hides_from_window_A() -> None:
@@ -68,14 +89,14 @@ def test_window_B_catches_the_rate_DEDUP_CARRYOVER_hides_from_window_A() -> None
 
     Dedup has no timeframe in its key, so 1h sends from before the flip
     hold 15m sends down for up to 12h. Here hours 0-12 send nothing and
-    hours 12-24 send 21: A = 21 (quiet), B = 21 -> 42/day (> 40, fires).
-    At 20 in hours 12-24 -> 40/day, which does not fire.
+    hours 12-24 send 21: A = 21 (quiet), B = 21 -> 42/day (> 40, a look).
+    At 20 in hours 12-24 -> 40/day, which is not.
     """
     late21 = [_at(12 + i * 0.5) for i in range(21)]
     vt = volume_trigger(late21, FLIP, _at(25))
-    assert (vt["window_a"], vt["fired_a"]) == (21, False)
-    assert (vt["window_b"], vt["window_b_per_day"], vt["fired_b"]) == (21, 42, True)
-    assert volume_trigger(late21[:20], FLIP, _at(25))["fired_b"] is False
+    assert (vt["window_a"], vt["last_24h"]) == (21, 21)
+    assert (vt["window_b"], vt["window_b_per_day"], vt["look"]) == (21, 42, True)
+    assert volume_trigger(late21[:20], FLIP, _at(25))["look"] is False
 
 
 def test_window_boundaries_are_half_open() -> None:
@@ -89,10 +110,10 @@ def test_window_boundaries_are_half_open() -> None:
 
 
 def test_trigger_does_not_wait_for_the_24h_to_finish() -> None:
-    """A flood is a flood in real time: 41 sends inside the first 6h fire
-    at 6h, with the 24h still incomplete."""
+    """A flood is a flood in real time: 41 sends inside the first 6h are a
+    look at 6h, with the 24h still incomplete."""
     vt = volume_trigger([_at(i * 0.1) for i in range(41)], FLIP, _at(6))
-    assert vt["fired_a"] is True
+    assert vt["look"] is True
     assert vt["complete"] is False
     assert vt["elapsed_h"] == 6.0
 

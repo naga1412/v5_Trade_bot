@@ -61,11 +61,14 @@ BASE_LANE = "1h"
 BASE_LANE_SECONDS = 3600
 SINGLETON = "BTC/USDT"
 # --- pre-registered triggers (see the pre-registration doc) ----------------
-VOLUME_TRIGGER_PER_DAY = 40
+# Above this many cards a day, volume is worth a look. It is not a fault: a
+# neutral market passes it on 41% of days with nothing wrong (issue #632), so
+# what decides it is the same day's 1h share (operator, 2026-12-11), not this.
+VOLUME_LOOK_PER_DAY = 40
 # Dedup keys on (symbol, direction) with NO timeframe, so 1h sends from the
 # 12h before the flip suppress 15m sends for up to 12h after it. Window A
 # (the first 24h) understates the steady rate; window B (hours 12-24,
-# doubled) does not. Either crossing 40/day fires.
+# doubled) does not.
 CARRYOVER_HOURS = 12
 # The structural signature of a 15m lane: bar closes at :15/:30/:45 as well
 # as :00. A 1h lane sends only on :00 closes. Uniform 15m firing puts ~75%
@@ -146,24 +149,25 @@ def percentile(values: list[float], q: float) -> float | None:
 
 
 def volume_trigger(send_times: list[datetime], flip_at: datetime, now: datetime) -> dict:
-    """Trigger 1, both windows, from the 15m send timestamps.
+    """Whether the 15m volume needs the same-day 1h comparison.
 
-    A = sends in [flip, flip+24h); fires when A > 40.
-    B = sends in [flip+12h, flip+24h), doubled; fires when 2*B > 40.
-    Both fire the moment they are crossed -- neither waits for the 24h to
-    finish, because a manual verifier is flooded in real time.
+    A = sends in [flip, flip+24h); B = sends in [flip+12h, flip+24h), doubled;
+    C = sends in the last 24h, which goes on watching after the flip's own day.
+    Any of them above VOLUME_LOOK_PER_DAY is a look, the moment it is crossed:
+    a manual verifier is flooded in real time.
     """
     end = flip_at + timedelta(hours=24)
     b_start = flip_at + timedelta(hours=CARRYOVER_HOURS)
     a = sum(1 for t in send_times if flip_at <= t < end)
     b = sum(1 for t in send_times if b_start <= t < end)
+    c = sum(1 for t in send_times if max(flip_at, now - timedelta(hours=24)) < t <= now)
     return {
         "elapsed_h": (now - flip_at).total_seconds() / 3600.0,
         "window_a": a,
         "window_b": b,
         "window_b_per_day": 2 * b,
-        "fired_a": a > VOLUME_TRIGGER_PER_DAY,
-        "fired_b": 2 * b > VOLUME_TRIGGER_PER_DAY,
+        "last_24h": c,
+        "look": max(a, 2 * b, c) > VOLUME_LOOK_PER_DAY,
         "complete": now >= end,
     }
 
@@ -1048,7 +1052,8 @@ async def main() -> int:
               f"suppressing its (symbol, direction) on {LANE} until 12h after it was sent")
         print(f"    all outcomes: {[(o, n) for o, n in others]}")
         print(f"    window A [0h,24h) sent = {vt['window_a']}   "
-              f"window B [12h,24h) sent = {vt['window_b']} -> {vt['window_b_per_day']}/day")
+              f"window B [12h,24h) sent = {vt['window_b']} -> {vt['window_b_per_day']}/day   "
+              f"last 24h sent = {vt['last_24h']}")
         print(f"    {cov_note}")
         print(f"    fleet {independent} pairs -> dedup ceiling {independent * 4}/day; "
               f"no weekend adjustment (1h cards run ~0.65x on Sat/Sun, 32 weekend days to 2026-12-06)")
@@ -1068,8 +1073,12 @@ async def main() -> int:
               f"{BASELINE_1H_MEDIAN_S}s / {BASELINE_1H_P90_S}s)")
         print(f"    share of sends on :15/:30/:45 closes = "
               f"{'n/a' if share is None else f'{share:.0%}'} (15m signature; 1h lane = 0%)")
-        if vt["fired_a"] or vt["fired_b"]:
-            verdicts.append("TRIGGER 1 FIRED: volume > 40/day -> RECOMMEND REVERT")
+        if vt["look"]:
+            verdicts.append(
+                f"TRIGGER 1 UNRESOLVED, not a revert signal: over {VOLUME_LOOK_PER_DAY} cards in a day. "
+                "It stays unresolved until set against what 1h would have sent the same day "
+                "(operator, 2026-12-11)"
+            )
         if med is not None and med > LATENCY_INVESTIGATE_MEDIAN_S:
             verdicts.append(f"latency median {med:.1f}s > {LATENCY_INVESTIGATE_MEDIAN_S:.0f}s -> investigate")
         if share is not None and len(closes) >= 8 and share < MIN_OFF_HOUR_SHARE:
