@@ -34,6 +34,7 @@ from app.healer.detectors import (
 )
 from app.healer.findings import HealerFinding, record_finding
 from app.healer.mtf_health_detector import detect_mtf_health
+from app.healer.regime_change_detector import detect_regime_change
 from app.healer.system_truth_detector import detect_system_truth
 from app.ops.alert_routing import alert_admin
 from app.ops.heartbeat import record_heartbeat
@@ -71,6 +72,9 @@ _DETECTORS: tuple[tuple[str, Detector], ...] = (
     # C7: the MTF check losing its data, which otherwise looks like a quiet
     # market because a card that cannot be checked is withheld.
     ("C7_mtf_health", detect_mtf_health),
+    # C8: the market regime has changed and stayed changed, so the score bar
+    # was chosen for a market that is no longer here.
+    ("C8_regime_change", detect_regime_change),
 )
 
 
