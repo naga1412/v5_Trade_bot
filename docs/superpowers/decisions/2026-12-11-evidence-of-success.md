@@ -44,6 +44,11 @@ got.
 | Adapters page | "Healthy" for all five | no adapter has a health check |
 | MTF pre-warm | "completed" | 0 of 30 loaded |
 | Liquidation monitor | "buffer healthy" | it compares the entry price with itself |
+| Nightly audit-chain check | sent a critical alert | it went to an email address nobody set up; it fired every night from 8 May (1,462 alerts over 218 nights) and every one was false |
+
+**The largest single instance is the healer.** C1 to C6 are 6 for 6 on rule 1: a check that crashed reported no findings, and no findings is also what healthy looks like. So every "healthy" reading the healer ever produced was unverified. That does not make them false. It means none of them can be told apart from a crash. #635 makes a crash page.
+
+**The audit-chain alarm could not tell a break from its own blind spot.** The nightly check hashes JSON columns as Postgres returns them, and JSONB reorders keys. So it could never reproduce a row with a JSON column, and it reported a break every night. A real break would have looked the same. On 12 December all 293,661 chained rows were re-derived the way they were written: every row reproduces, from 7 May (brain_decisions from 19 July), with no broken link. That reading has limits. Nothing outside the database anchors the chain, so a full rewrite by someone with database access is not excluded. Unhashed columns (`mtf_agreement`, `p_win`, `symbol_source` and others) are not covered. `prediction_validations` and `dispatch_decisions` are not chained. Intact is not the same as true, so 480 shadow trades (every 22nd id) were also checked against Binance candles. 479 match on entry, exit bar and exit reason. The other one (id 7993, TSLAB/USDT 15m) closed one bar after the first touch.
 
 ## Still broken, 11 December 2026
 
@@ -83,6 +88,8 @@ alive a task that is producing. `health_pinger` reports adapters nobody checked.
   looks at the newest file's date, not whether it can be restored.
 
 **Backups:** `backup.sh` sends ✅ with no off-site copy made.
+
+**Records:** `prediction_validations` records the wrong outcome. A row falls due when the target bar opens. The validator then takes the latest bar's close, which is the price seconds after the open, or the price whenever it gets to the row. 104,068 rows in September and October were validated more than 3 bars late. On a 450-row check, 4 target prices matched the real close, and the recorded move had a correlation of −0.015 with the real one. It feeds the dashboard's "Live accuracy" badge and the `direction-performance` probe. It voids the Phase 2.1 brain AGREE/DISAGREE study; the brain conclusion stands on the Phase 2 offline evaluation. None of the shadow, candle or dispatch results rests on it.
 
 ## Audit of rule 2, 11 December 2026
 
