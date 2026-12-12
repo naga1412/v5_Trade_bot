@@ -7,10 +7,11 @@ For each iteration:
         result = verify_chain(session, table)   # whitelist-native path
         if not result.ok:
             log.error
-            alert_admin(...)
             INSERT into auth_violations (attempted_email='system', reason=...)
+    alert_admin(...) if any of those is new, or it is Monday
 
-Errors during one table's verify don't abort the rest of the round.
+Errors during one table's verify don't abort the rest of the round, but they
+do fail it: the heartbeat says "error", and the watchdog reports that.
 asyncio.CancelledError propagates so the loop is cancellable cleanly on
 shutdown (see app.main:lifespan).
 
@@ -53,7 +54,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.db.audit import HASH_PAYLOAD_COLUMNS
 from app.db.audit_verify import verify_chain
-from app.ops.alerts import alert_admin
+from app.ops.alert_routing import alert_admin
 from app.ops.heartbeat import record_heartbeat
 
 log = logging.getLogger(__name__)
@@ -111,57 +112,65 @@ async def _record_violation(
     await session.commit()
 
 
+async def _recorded_before(session: AsyncSession, *, table: str, row_id: int) -> bool:
+    """Did an earlier night find this same break?"""
+    return (await session.execute(
+        sa.text(
+            "SELECT 1 FROM auth_violations "
+            "WHERE attempted_email = :e AND reason = :r LIMIT 1"
+        ),
+        {"e": "system", "r": f"audit_chain_broken:{table}:{row_id}"},
+    )).first() is not None
+
+
 async def _check_all_chains(
     session_factory: async_sessionmaker[AsyncSession],
+    *,
+    now: datetime | None = None,
 ) -> None:
     """One-shot verifier round across every table the verifier walks.
 
     Public for D4 integration tests so the test can drive a single round
     without spinning up the full :func:`run_audit_verifier_loop` time-loop.
-    Errors during one table's verify are logged and swallowed so the rest
-    of the round continues; asyncio.CancelledError still propagates.
-    """
-    async with session_factory() as session:
-        for table in _tables_to_verify():
-            try:
-                result = await verify_chain(session, table)
-            except asyncio.CancelledError:
-                raise
-            except Exception:  # noqa: BLE001
-                log.exception("audit verifier crashed for %s", table)
-                continue
 
-            if not result.ok:
-                first_id = (
-                    result.violations[0].row_id if result.violations else -1
-                )
+    Every break found is recorded. The operator is told when one is new, and
+    of all of them on Mondays: four have been found every night for months.
+
+    Raises when a table could not be checked, or when the operator could not
+    be told, after checking every table.
+    """
+    broken: list[str] = []
+    unchecked: list[str] = []
+    new = False
+    for table in _tables_to_verify():
+        try:
+            async with session_factory() as session:
+                result = await verify_chain(session, table)
+                if result.ok:
+                    log.info(
+                        "audit verifier ok: %s rows_checked=%d",
+                        table, result.rows_checked,
+                    )
+                    continue
+                row = result.violations[0].row_id if result.violations else -1
                 log.error(
                     "audit chain BROKEN at %s row %s "
                     "(checked=%d, violations=%d)",
-                    table,
-                    first_id,
-                    result.rows_checked,
-                    len(result.violations),
+                    table, row, result.rows_checked, len(result.violations),
                 )
-                await alert_admin(
-                    f"Audit chain broken: {table} "
-                    f"first_violation_row={first_id}",
-                    severity="critical",
-                )
-                try:
-                    await _record_violation(
-                        session, table=table, row_id=first_id,
-                    )
-                except Exception:  # noqa: BLE001
-                    log.exception(
-                        "failed to record audit_violations row for %s", table,
-                    )
-            else:
-                log.info(
-                    "audit verifier ok: %s rows_checked=%d",
-                    table,
-                    result.rows_checked,
-                )
+                broken.append(f"{table} from row {row}")
+                new |= not await _recorded_before(session, table=table, row_id=row)
+                await _record_violation(session, table=table, row_id=row)
+        except Exception:  # noqa: BLE001
+            log.exception("audit verifier crashed for %s", table)
+            unchecked.append(table)
+
+    summary = "Audit chain broken: " + "; ".join(broken)
+    monday = (now or datetime.now(UTC)).weekday() == 0
+    if broken and (new or monday) and not await alert_admin(summary, level="critical"):
+        raise RuntimeError(f"could not tell the operator: {summary}")
+    if unchecked:
+        raise RuntimeError(f"could not check {', '.join(unchecked)}")
 
 
 async def run_audit_verifier_loop(

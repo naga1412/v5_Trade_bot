@@ -10,10 +10,9 @@ diffs against yesterday's baseline, since it's a full field/layer/trap/
 endpoint liveness sweep rather than a targeted anomaly check — see its
 own module docstring.
 
-The critical-severity finding from any detector fans out to
-:func:`app.ops.alert_routing.alert_admin` at severity='critical' so the
-operator's phone lights up. Non-critical findings are structured-log
-only + persist to ``healer_findings`` for the healer-status probe.
+Critical and warning findings go to the operator's phone through
+:func:`app.ops.alert_routing.alert_admin`. Every finding, "info" included, is
+logged and written to ``healer_findings`` for the healer-status probe.
 """
 from __future__ import annotations
 
@@ -74,9 +73,10 @@ _DETECTORS: tuple[tuple[str, Detector], ...] = (
 )
 
 
-# Critical pages not yet delivered, tried again every tick: a page Telegram
-# refused was otherwise gone, and the detector that raised it thinks it spoke.
-_undelivered: deque[str] = deque(maxlen=20)
+# Pages not yet delivered, as (severity, text), tried again every tick: a page
+# Telegram refused was otherwise gone, and the detector that raised it thinks
+# it spoke.
+_undelivered: deque[tuple[str, str]] = deque(maxlen=20)
 
 # Consecutive crashes per detector. A crashed detector is watching nothing, so
 # it pages on the 2nd in a row, then every 6 hours (72 ticks).
@@ -98,7 +98,7 @@ async def _deliver_pages() -> None:
     refused = 0
     for page in list(_undelivered):
         try:
-            delivered = await alert_admin(page, level="critical")
+            delivered = await alert_admin(page[1], level=page[0])
         except Exception as e:  # noqa: BLE001
             log.warning("healer: alert_admin raised: %s", e)
             delivered = False
@@ -129,10 +129,8 @@ async def run_one_tick(
     """One pass over every detector. Returns per-detector finding counts,
     -1 for a detector that crashed.
 
-    Every finding is persisted via :func:`record_finding`. Critical
-    findings additionally fan out to :func:`alert_admin` at
-    severity='critical' — that's the Telegram-first path per the healer
-    Phase 0 alerting policy.
+    Every finding is persisted via :func:`record_finding`, and every one
+    that is not "info" is sent to the operator.
     """
     counts: dict[str, int] = {}
     for label, detector in _DETECTORS:
@@ -157,11 +155,10 @@ async def run_one_tick(
             log.warning(
                 "healer[%s] %s: %s", f.severity, f.detector_name, f.summary,
             )
-            if f.severity == "critical":
+            if f.severity != "info":
                 # Telegram refuses anything over 4,096 characters.
-                _undelivered.append(
-                    f"[HEALER] {f.detector_name}: {f.summary}"[:4000],
-                )
+                page = f"[HEALER] {f.detector_name}: {f.summary}"[:4000]
+                _undelivered.append((f.severity, page))
     await _deliver_pages()
     return counts
 

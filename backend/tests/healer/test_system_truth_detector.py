@@ -136,7 +136,7 @@ async def test_new_pure_constant_key_with_no_prior_variance_warns_not_pages(
     """2026-08-14 recalibration: a NEW finding that is CONSTANT-only, on a
     mature table, with no evidence it was ever observed varying, is a
     new-field-constant (by design or coincidence) -- not a regression.
-    Files at warning (triage, no Telegram page), not critical."""
+    Files at info (triage, no Telegram page), not critical."""
     engine = await _mk_healer_findings_engine()
     factory = async_sessionmaker(engine, expire_on_commit=False)
     await _seed_baseline(factory, {}, ever_varying=[])
@@ -148,9 +148,9 @@ async def test_new_pure_constant_key_with_no_prior_variance_warns_not_pages(
     out = await detect_system_truth(factory)
 
     assert not [f for f in out if f.severity == "critical"]
-    warnings = [f for f in out if f.severity == "warning"]
-    assert len(warnings) == 1
-    assert warnings[0].details["key"] == "flow_feature_snapshots.source"
+    assert not [f for f in out if f.severity == "warning"]
+    notes = [f for f in out if "key" in f.details]
+    assert [f.details["key"] for f in notes] == ["flow_feature_snapshots.source"]
     await engine.dispose()
 
 
@@ -279,3 +279,31 @@ async def test_cadence_gate_skips_second_call_within_interval(monkeypatch) -> No
     out = await detect_system_truth(_boom)
     assert out == []
     await engine.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("broken", ["_section1", "_section4"])
+async def test_a_sweep_that_fails_is_itself_an_alarm(monkeypatch, broken) -> None:
+    """It runs once a day, and a failure used to read as "nothing new"."""
+    engine = await _mk_healer_findings_engine()
+    factory = async_sessionmaker(engine, expire_on_commit=False)
+    await _seed_baseline(factory, {}, ever_varying=[])
+    _stub_sections(monkeypatch, {}, mature_tables=set())
+
+    async def fails(*_):
+        raise RuntimeError("bad column")
+
+    monkeypatch.setattr(f"app.healer.system_truth_detector.{broken}", fails)
+    [f] = await detect_system_truth(factory)
+    assert f.severity == "critical"
+    assert "bad column" in f.summary
+    await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_a_lost_baseline_is_not_mistaken_for_the_first_run(monkeypatch) -> None:
+    """The first run raises nothing, so everything new that day was lost."""
+    _stub_sections(monkeypatch, {"t.c": ["DEAD"]}, mature_tables=set())
+    empty = create_async_engine("sqlite+aiosqlite:///:memory:")
+    [f] = await detect_system_truth(async_sessionmaker(empty, expire_on_commit=False))
+    assert f.severity == "critical"

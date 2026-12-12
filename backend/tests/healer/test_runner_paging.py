@@ -18,16 +18,21 @@ def healer(monkeypatch):
     class Healer:
         telegram_up = True
         delivered: list[str] = []
+        levels: list[str] = []
 
         def finds(self, *script) -> None:
-            """Each tick's result: a message to page, None, or an exception."""
+            """Each tick's result: a message to page (critical unless given as
+            (severity, message)), None, or an exception."""
             todo = list(script)
 
             async def detect(_sf):
                 r = todo.pop(0)
                 if isinstance(r, Exception):
                     raise r
-                return [] if r is None else [HealerFinding("x", "critical", r)]
+                if r is None:
+                    return []
+                severity, text = r if isinstance(r, tuple) else ("critical", r)
+                return [HealerFinding("x", severity, text)]
 
             monkeypatch.setattr(runner, "_DETECTORS", (("X", detect),))
 
@@ -35,11 +40,12 @@ def healer(monkeypatch):
             return await runner.run_one_tick(None)
 
     h = Healer()
-    h.delivered = []
+    h.delivered, h.levels = [], []
 
     async def alert(message: str, *, level: str = "warning") -> bool:
-        if h.telegram_up and level == "critical":
+        if h.telegram_up:
             h.delivered.append(message)
+            h.levels.append(level)
         return h.telegram_up
 
     async def record(*a, **k) -> None: ...
@@ -112,7 +118,7 @@ async def test_when_telegram_is_down_a_tick_gives_up_quickly(healer, monkeypatch
         return False
 
     monkeypatch.setattr(runner, "alert_admin", down)
-    runner._undelivered.extend(f"page {n}" for n in range(15))
+    runner._undelivered.extend(("critical", f"page {n}") for n in range(15))
     healer.finds(None)
     await healer.tick()
     assert len(tries) == 2
@@ -167,3 +173,19 @@ async def test_a_check_still_crashing_six_hours_later_says_so_again(healer):
 async def test_the_heartbeat_does_not_show_a_crash_as_found_nothing(healer):
     healer.finds(ValueError("bad column"))
     assert await healer.tick() == {"X": -1}
+
+
+@pytest.mark.asyncio
+async def test_a_warning_reaches_the_operator_as_a_warning(healer):
+    """Warnings were written to the database and sent to nobody."""
+    healer.finds(("warning", "57 of 58 pairs stale"))
+    await healer.tick()
+    assert healer.delivered == ["[HEALER] x: 57 of 58 pairs stale"]
+    assert healer.levels == ["warning"]
+
+
+@pytest.mark.asyncio
+async def test_a_note_is_not_sent(healer):
+    healer.finds(("info", "new column"))
+    await healer.tick()
+    assert healer.delivered == []
