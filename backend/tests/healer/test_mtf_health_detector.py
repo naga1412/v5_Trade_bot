@@ -88,11 +88,57 @@ async def test_full_coverage_is_quiet():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("unread_rows", "pages"), [(22, False), (23, True)])
-async def test_floor_is_78_percent(unread_rows: int, pages: bool):
-    """Of 100 bars, 22 wholly unread is 78% read: at the floor, not under it."""
+@pytest.mark.parametrize(("unread_rows", "pages"), [(5, False), (6, True)])
+async def test_floor_on_15m_is_95_percent(unread_rows: int, pages: bool):
+    """Of 100 bars, 5 wholly unread is 95% read: at the floor, not under it."""
     rows = _rows(100 - unread_rows, 6) + _rows(unread_rows, 0)
     assert bool(await c7.detect_mtf_health(await _db(rows), now=NOW)) is pages
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("unread_rows", "pages"), [(22, False), (23, True)])
+async def test_floor_on_1h_is_still_78_percent(monkeypatch, unread_rows: int, pages: bool):
+    """1h keeps the floor measured on 1h; nothing measured since says otherwise."""
+    monkeypatch.setattr(c7, "live_lane_timeframe", lambda: "1h")
+    rows = _rows(100 - unread_rows, 6, tf="1h") + _rows(unread_rows, 0, tf="1h")
+    assert bool(await c7.detect_mtf_health(await _db(rows), now=NOW)) is pages
+
+
+def _bars_15m(dead: dict[int, int], pairs: int = 50):
+    """The window as it looks at 15m: the 9 bars scored in the last 2h15m.
+
+    `dead` maps a bar (1 = newest) to how many of its pairs had no read at all.
+    """
+    rows: list[tuple[str, datetime, dict | None]] = []
+    for k in range(1, 10):
+        ts = NOW - k * timedelta(minutes=15)
+        rows += [("15m", ts, None)] * dead.get(k, 0)
+        rows += [("15m", ts, ALL)] * (pairs - dead.get(k, 0))
+    return rows
+
+
+@pytest.mark.asyncio
+async def test_one_dead_15m_bar_pages_at_once():
+    """A wedge is caught on the first bar it empties, not the second."""
+    found = await c7.detect_mtf_health(await _db(_bars_15m({1: 50})), now=NOW)
+    assert [f.severity for f in found] == ["critical"]
+    assert "alarm is at 95%" in found[0].summary
+
+
+@pytest.mark.asyncio
+async def test_the_worst_bar_seen_on_15m_does_not_page():
+    """12-11 16:15Z, the worst bar in the 15m lane's first 25 hours: 6 pairs
+    unread and 8 more timeframes missing, 86% of the bar. It cleared by the next
+    bar, so over the window it is 98.4%, and a floor that paged on it would page
+    on every such burst. (Prod had 51 pairs on that bar; 50 here.)"""
+    rows = _bars_15m({1: 6})
+    for i in range(3):  # SOL 3, CKB 2, ENA 3 -> 8 more missing
+        rows[6 + i] = ("15m", NOW - timedelta(minutes=15),
+                       {t: 0 for t in mtf.TIMEFRAMES[(3, 2, 3)[i]:]})
+    db = await _db(rows)
+    bars, coverage = await c7._coverage(db, NOW)
+    assert (bars, round(coverage, 4)) == (450, 0.9837)
+    assert await c7.detect_mtf_health(db, now=NOW) == []
 
 
 @pytest.mark.asyncio
