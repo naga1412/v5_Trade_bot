@@ -1669,16 +1669,20 @@ jobs:
           W=/var/log/trading-radar-watchdog.log
           echo "=== host watchdog.sh ($W, current file only)"
           echo "  span $(head -1 "$W" | cut -c2-21) .. $(tail -1 "$W" | cut -c2-21), $(wc -l < "$W") lines"
-          echo "  lines logged beside a send: NEW $(grep -ac 'NEW:' "$W"), PERSIST-ESCALATE $(grep -ac 'PERSIST-ESCALATE:' "$W"), RESOLVED $(grep -ac 'RESOLVED:' "$W")"
+          # tee -a plus cron's >> write every line twice, so count DISTINCT lines.
+          u() { grep -a "$1" "$2" | sort -u | wc -l; }
+          echo "  sends (distinct lines logged beside one): NEW $(u 'NEW:' "$W"), PERSIST-ESCALATE $(u 'PERSIST-ESCALATE:' "$W"), RESOLVED $(u 'RESOLVED:' "$W"); last 30 days: $(grep -aE 'NEW:|PERSIST-ESCALATE:|RESOLVED:' "$W" | sort -u | awk -v c="$(date -u -d '30 days ago' +%Y-%m-%d)" 'substr($0,2,10) >= c' | wc -l)"
           echo "  'telegram unset; skipping notify': $(grep -ac 'telegram unset; skipping notify' "$W")"
           echo "  delivery: NOT RECORDED. notify_telegram sends curl's output to /dev/null, so this log cannot show a send succeeded or failed."
           B=/var/log/trading-radar-brain-cron.log
           echo "=== host brain cron ($B)"
-          echo "  runs $(grep -ac 'starting nightly retrain' "$B"); 'notify FAILED' $(grep -ac 'notify FAILED' "$B") (last: $(grep -a 'notify FAILED' "$B" | tail -3 | cut -c2-21 | tr '\n' ' ')); 'secrets unset; skipping notify' $(grep -ac 'secrets unset; skipping notify' "$B")"
+          echo "  runs $(u 'starting nightly retrain' "$B") (distinct); 'notify FAILED' $(u 'notify FAILED' "$B"); 'secrets unset; skipping notify' $(u 'secrets unset; skipping notify' "$B")"
+          echo "  'secrets unset; skipping notify' by month (distinct lines):"; grep -a 'secrets unset; skipping notify' "$B" | sort -u | cut -c2-8 | uniq -c | sed 's/^/    /'
+          echo "  newest 'secrets unset': $(grep -a 'secrets unset; skipping notify' "$B" | tail -1 | cut -c2-21); newest run: $(grep -a 'starting nightly retrain' "$B" | tail -1 | cut -c2-21)"
           echo "  delivery: a non-200 writes 'notify FAILED'; a 200 writes nothing, so success is inferred from absence."
           K=/var/log/trading-radar-backup.log
           echo "=== host backup.sh ($K)"
-          echo "  runs $(grep -ac 'starting daily backup' "$K"); 'skipping notify' $(grep -ac 'skipping notify' "$K")"
+          echo "  runs $(u 'starting daily backup' "$K") (distinct); 'skipping notify' $(u 'skipping notify' "$K")"
           echo "  delivery: NOT RECORDED (curl output to /dev/null)."
           AUDIT
               ;;
