@@ -53,6 +53,31 @@ got.
 
 **The audit-chain alarm could not tell a break from its own blind spot.** The nightly check hashes JSON columns as Postgres returns them, and JSONB reorders keys. So it could never reproduce a row with a JSON column, and it reported a break every night. A real break would have looked the same. On 12 December all 293,661 chained rows were re-derived the way they were written: every row reproduces, from 7 May (brain_decisions from 19 July), with no broken link. That reading has limits. Nothing outside the database anchors the chain, so a full rewrite by someone with database access is not excluded. Unhashed columns (`mtf_agreement`, `p_win`, `symbol_source` and others) are not covered. `prediction_validations` and `dispatch_decisions` are not chained. Intact is not the same as true, so 480 shadow trades (every 22nd id) were also checked against Binance candles. 479 match on entry, exit bar and exit reason. The other one (id 7993, TSLAB/USDT 15m) closed one bar after the first touch.
 
+## The advisory side: numbers carry preconditions too
+
+> **Before any inference off a reported number, state that number's
+> interpretability preconditions and confirm they held.**
+
+This is rule 2 applied to analysis, set by the operator on 13 December. A
+reported number is a reading. Its preconditions are the conditions under which
+it means what it seems to mean. The code-side instances above are checks that
+reported success they had not measured. These are numbers carried past the
+population or conditions they were measured on. Five in three days, made by
+both sides of the exchange:
+
+| Number | Read as | The precondition it needed | What was true |
+|---|---|---|---|
+| 96% of 15m cards need the +0.10 L2 bonus to clear 0.48 (11 Dec) | 0.48 is an L2-agreement filter, so L2's agreement rate drives volume | the bonus must be uncommon among the bars that just missed, too | L2 agrees on 94% of all bars scoring 0.38 or more. The bonus is close to a constant, and the score decides |
+| About 20 cards a day at 0.48 (10 Dec) | the steady state, with volume stepping down at about 60 hours when `thin_orderbook` comes online | the replay must have run long enough for `thin_orderbook` to fire | the replay held 504 bars and the trap needs 744, so 20 a day is the trap-off figure. The trap's real effect is about −2% (274 to 268 cards). There is no step at 60 hours |
+| corr(cards a day, pairs) = −0.16 (11 Dec) | fleet drift cannot move the 21.3 cards a day | measured at 15m, within one regime | a raw 1h correlation over 51 weekdays, not controlled for regime. Fleet drift's effect on 15m volume is unmeasured (#632) |
+| dedup suppression 24 of 40 = 60% (12 Dec) | a ratio of 0.71 against the replay's 44%, so about 15 cards a day, and the bar question reopens | count only after hour 12, when 1h cards sent before the flip no longer suppress 15m ones. This was written down before the flip, on 11 December | 14 of the 24 were 1h carry-over. A cooldown holding only 15m cards gives 17 of 40 = 42.5%, against the replay's 44.1%. The revision was retracted on 13 December |
+| the liquidity re-check drops "about 16%" (12 Dec) | the share of cards the re-check removes | the denominator must be the population the drops came from | 3 drops ÷ 16 cards sent. Drops over survivors is not a rate. 3 of the 59 bars that cleared 0.48 is 5.1% |
+
+The dedup row shows how it happens. The precondition had been written in
+advance. The probe printed the carry-over line. The rate was still handed over
+whole, and the inference was built on that. **Whoever reports a rate splits it
+by its stated precondition, or says plainly that it is unsplit.**
+
 ## Still broken, 11 December 2026
 
 PR #635 fixes the first three rows above and the nightly audit-chain check.
@@ -119,3 +144,23 @@ How some of them fail, as a guide to what to look for:
 - `signal-lookup` searches for `TRXUSDT`; the table stores `TRX/USDT`.
 - `brain-cron-trigger` looks for a log line that nothing writes.
 - `top-decile-anomaly` reports a parse failure as "no data".
+
+**The trial's own instrument misreported the things it exists to report (12
+December).** `lane_readback.py` is the probe every 15m trial read runs. Two
+faults:
+
+- **It recommended a revert on a regime change.** Over 40 cards a day printed
+  "TRIGGER 1 FIRED: volume > 40/day -> RECOMMEND REVERT". A neutral market
+  passes 40 on 41% of days with nothing wrong. So if the bear market lifted,
+  the instrument would have advised reverting the lane. That is the misreading
+  the read order (regime gate first) exists to prevent. It now says "TRIGGER 1
+  UNRESOLVED, not a revert signal" until the same day's 1h share is known.
+- **It contradicted itself about a fleet refresh.** A fleet snapshot written
+  71 seconds after C3 last looked was reported in section [4] as "inside boot
+  grace", in the same read whose section [2] showed the process was hours old.
+  Main's copy (from #628) does not handle the race at all. A read in that
+  window prints MISMATCH and "TRIGGER 2 FIRED ... RECOMMEND IMMEDIATE REVERT".
+
+Both are fixed on #640, which merges after Monday because `backend/scripts`
+deploys. Until then, trial reads run from #640's branch, and main's copy of the
+probe must not be used for a trial read.
