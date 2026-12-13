@@ -89,6 +89,7 @@ on:
           - brain-status # READ-ONLY (2026-12-13, operator N1). The brain's state from the RUNNING backend: its start, what it logged about the RL checkpoint, the weights on disk, and the nightly cron's outcome and message, night by night since July. Starts, stops, loads and trains nothing.
           - healer-c7-selftest # SENDS 7 real Telegram messages marked DRILL, to the chat the trade cards go to. Proves the multi-timeframe alarm (healer C7) reaches the operator: loses a real client's connections, loses real MTF reads, and reads the real December outage, then checks Telegram's receipt for each page and that a worse state pages again. Own process, so the live lane's client is not touched; no DB write. Runs THIS REF's code, so it works before the code is deployed. PROD ONLY, ignores TARGET.
           - alert-delivery-audit # READ-ONLY (2026-12-13, operator L5). The question is not which severity tiers deliver but which alert PRODUCERS deliver, measured. Per saved backend log (one per container process, scripts/dump_container_log.sh) and the running container: every alert_admin call by level and message (digits as #), and for each critical one whether alert_routing then logged Telegram's message_id or a Telegram failure; every alert that fell to SMTP, which ends there when SMTP is unset. Host scripts: how many sends watchdog.sh / backup.sh / the brain cron attempted and what their logs can say about delivery. Prints counts and redacted message keys only, never raw lines (an httpx error line can hold the bot token). ~30s.
+          - telegram-manifest # READ-ONLY (2026-12-13, operator M2). One line per Telegram-bound send since 12-11 00:00Z with its time: backend critical alerts and receipts, card-send failures, brain cron, backup.sh, watchdog.sh, and whether they all use one chat. A receipt is the API accepting a message, not the phone showing it.
           - healer-c7-live-drill # SENDS 1 real Telegram message marked DRILL. Makes the RUNNING backend raise its own multi-timeframe alarm (healer C7) with the reading it has, and fails unless the log of that process shows the alarm and Telegram's receipt for it. healer-c7-selftest runs in its own process, so it cannot show this. Takes up to 6 minutes. PROD ONLY, ignores TARGET.
           - regime-live-check # READ-ONLY: BUG 1 diagnostic — reports the live process's regime cache state, attempts a FRESH BTCUSDT daily-kline fetch + classification (isolates fetch-failure vs cache-never-persists vs genuine neutral), and prints REGIME_GATE_ENABLED/ADX_GATE_ENABLED's deployed values.
           - prod-env-reload # WRITE (process only, no DB write), PROD ONLY: `docker compose up -d backend`, which RE-READS .env. Exists because `prod-restart-only` uses `docker compose restart`, and restart PRESERVES the container's existing environment -- an .env edit followed by a restart leaves a healthy container reporting the OLD values, with no error, no unhealthy status and nothing in the logs. That happened 2026-10-23 with DISABLE_SHORT_SIGNALS and MIN_ENTRY_SCORE_SHORT: the file was correct, the restart succeeded, and both values stayed stale until `up -d` was run -- and the correct verb was already in this file, in shadow-allow-shorts-enable, which uses `up -d` for precisely this reason. Use THIS probe for any CONFIGURATION change and `prod-restart-only` only to bounce the process without re-reading config. Prints RestartCount + StartedAt before/after. *** THEN RUN `settings-check` AND READ THE VALUES BACK: an env flip is NOT APPLIED until the running object has been read back. Reading the .env file establishes only what the file says. ***
@@ -1686,6 +1687,74 @@ jobs:
           echo "  runs $(u 'starting daily backup' "$K") (distinct); 'skipping notify' $(u 'skipping notify' "$K")"
           echo "  delivery: NOT RECORDED (curl output to /dev/null)."
           AUDIT
+              ;;
+            telegram-manifest)
+              # READ-ONLY (2026-12-13, operator M2). One line per Telegram-bound
+              # send since 2026-12-11 00:00Z, with its time, so the operator can
+              # check the phone against a list. A RECEIPT is Telegram's API
+              # accepting the message, not the phone showing it. Message text is
+              # cut at 160 characters and redacted as in alert-delivery-audit;
+              # failure text is never printed (an httpx error can carry the
+              # token inside the URL). Chat ids and tokens are compared, never
+              # printed.
+              ssh -i ~/.ssh/hetzner_key "$USER_DEFAULTED@$HETZNER_HOST" bash -s <<'MANIFEST'
+          set -u
+          D=/var/backups/trading-radar/container-logs
+          A=$(mktemp); R=$(mktemp); T=$(mktemp)
+          cat > "$R" <<'AWK'
+          function red(s) {
+            gsub(/bot[0-9]+:[A-Za-z0-9_-]+/, "bot<redacted>", s)
+            gsub(/[A-Za-z0-9_-][A-Za-z0-9_-][A-Za-z0-9_-][A-Za-z0-9_-][A-Za-z0-9_-][A-Za-z0-9_-][A-Za-z0-9_-][A-Za-z0-9_-][A-Za-z0-9_-][A-Za-z0-9_-][A-Za-z0-9_-][A-Za-z0-9_-][A-Za-z0-9_-][A-Za-z0-9_-][A-Za-z0-9_-][A-Za-z0-9_-][A-Za-z0-9_-][A-Za-z0-9_-][A-Za-z0-9_-][A-Za-z0-9_-][A-Za-z0-9_-][A-Za-z0-9_-][A-Za-z0-9_-][A-Za-z0-9_-][A-Za-z0-9_-][A-Za-z0-9_-][A-Za-z0-9_-][A-Za-z0-9_-][A-Za-z0-9_-][A-Za-z0-9_-]+/, "<long>", s)
+            return substr(s, 1, 160)
+          }
+          AWK
+          cp "$R" "$A"
+          cat >> "$A" <<'AWK'
+          NR == 1 { first = substr($1, 1, 19) }
+          { last = substr($1, 1, 19) }
+          $1 < "2026-12-11T00:00:00" { next }
+          /alert_admin \[critical\]: / { m = $0; sub(/.*alert_admin \[critical\]: /, "", m); printf "  %s  CRITICAL ALERT    %s\n", substr($1, 1, 19), red(m); next }
+          /alert_routing: telegram delivered message_id=/ { m = $0; sub(/.*message_id=/, "", m); sub(/[^0-9].*/, "", m); printf "  %s  RECEIPT message_id=%s\n", substr($1, 1, 19), m; next }
+          /alert_routing: telegram HTTP error/ { printf "  %s  TELEGRAM FAILED (HTTP error, text withheld)\n", substr($1, 1, 19); next }
+          /alert_routing: telegram returned/ { m = $0; sub(/.*telegram returned /, "", m); sub(/[^0-9].*/, "", m); printf "  %s  TELEGRAM FAILED (status %s)\n", substr($1, 1, 19), m; next }
+          /trade signal sendMessage non-200/ { printf "  %s  CARD SEND FAILED (non-200)\n", substr($1, 1, 19); next }
+          /_send_telegram_signal: .*outbound POST/ { printf "  %s  CARD SEND FAILED\n", substr($1, 1, 19); next }
+          /_send_telegram_signal: .*unset/ { printf "  %s  CARD NOT SENT (Telegram env unset)\n", substr($1, 1, 19); next }
+          END { printf "  (log spans %s .. %s)\n", first, last }
+          AWK
+          cat >> "$R" <<'AWK'
+          { print red($0) }
+          AWK
+          echo "=== same chat? (compared on the host, values never printed)"
+          same() { if [ -z "$1" ] || [ -z "$2" ]; then echo "unset on one side"; elif [ "$1" = "$2" ]; then echo same; else echo DIFFERENT; fi; }
+          bc=$(docker exec tr-backend printenv TELEGRAM_CHAT_ID 2>/dev/null); bt=$(docker exec tr-backend printenv TELEGRAM_BOT_TOKEN 2>/dev/null)
+          ec=$(set -a; . /opt/trading-radar/.env >/dev/null 2>&1; printf '%s' "${TELEGRAM_CHAT_ID:-}"); et=$(set -a; . /opt/trading-radar/.env >/dev/null 2>&1; printf '%s' "${TELEGRAM_BOT_TOKEN:-}")
+          echo "  backend chat id vs the .env the host scripts source: $(same "$bc" "$ec"); bot token: $(same "$bt" "$et")"
+          echo "  (alerts and signal cards both use the backend's TELEGRAM_CHAT_ID; watchdog.sh, backup.sh and the brain cron source .env)"
+          unset bc bt ec et
+          echo "=== backend: every critical alert, Telegram receipt and card-send failure since 2026-12-11 00:00Z"
+          echo "  saved logs:"; ls -l --time-style=long-iso "$D" 2>/dev/null | awk 'NR > 1 { print "    " $8 }'
+          echo "  NOT SAVED: the container that ran before 2026-12-11 06:57Z (its log went with it at the flip)."
+          docker logs --timestamps tr-backend > "$T" 2>&1
+          for f in "$D"/*.log.gz "$T"; do
+            [ -f "$f" ] || continue
+            if [ "$f" = "$T" ]; then echo "--- the running tr-backend"; else echo "--- $(basename "$f")"; fi
+            zcat -f "$f" | awk -f "$A"
+          done
+          rm -f "$A" "$T"
+          B=/var/log/trading-radar-brain-cron.log
+          echo "=== brain cron since 2026-12-04 (distinct; the log tail it copies on failure is left out). Each run that reaches a notify sends one message."
+          grep -a '^\[2026-12-' "$B" | awk '$0 >= "[2026-12-04"' | sort -u | awk -f "$R" | cut -c1-200
+          K=/var/log/trading-radar-backup.log
+          echo "=== backup.sh since 2026-12-11 (a run that finishes sends one message; curl's output is discarded)"
+          grep -aE '^\[2026-12-(1[1-9]|2)' "$K" | sort -u | awk -f "$R" | cut -c1-200
+          W=/var/log/trading-radar-watchdog.log
+          echo "=== watchdog.sh since 2026-12-11: the lines it logs beside a notify_telegram call"
+          grep -aE '^\[2026-12-(1[1-9]|2)' "$W" | grep -aE 'NEW:|PERSIST-ESCALATE:|RESOLVED:|heartbeat sent|skipping notify' | sort -u | awk -f "$R" | cut -c1-200
+          echo "=== schedules that run a sender (root crontab and /etc/cron.d; lines naming a secret dropped)"
+          { crontab -l 2>/dev/null; cat /etc/cron.d/* 2>/dev/null; } | grep -aE 'watchdog|backup|brain|healer|selftest|trading-radar' | grep -avE 'TOKEN|SECRET|PASS|KEY' | cut -c1-200
+          rm -f "$R"
+          MANIFEST
               ;;
             healer-c7-live-drill)
               ssh -i ~/.ssh/hetzner_key "$USER_DEFAULTED@$HETZNER_HOST" bash -s <<'DRILL'
