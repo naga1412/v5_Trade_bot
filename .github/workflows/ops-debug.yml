@@ -86,6 +86,7 @@ on:
           - healer-status # READ-ONLY: current + last-24h healer findings summary (Phase 0). Groups by detector_name, severity + shows the 10 most-recent rows for triage.
           - healer-selftest # SENDS one synthetic [SELFTEST]-tagged CRITICAL alert through the full alert_routing chain (Telegram > SMTP > log). Operator confirms physical Telegram receipt on their phone — the acceptance test for healer Phase 0 alerting. Also records one healer_findings row so healer-status shows when it last ran.
           - healer-c1-selftest # TIER 2b defect-sweep fix (2026-08-06). C1 (dispatch-error monitor) had ZERO rows ever in healer_known_error_types — its alarm path had never been proven to fire. Injects a synthetic, uniquely-named dispatch exception via the real record_dispatch_error, runs the real C1 detector against it, and confirms it classifies as NEVER-BEFORE-SEEN + fires a critical alert through the real alert_routing chain (operator confirms physical Telegram receipt, same acceptance test as healer-selftest). Permanent on-demand canary — a fresh exception type every run, so it proves itself again on every future run, not just once.
+          - brain-status # READ-ONLY (2026-12-13, operator N1). The brain's state from the RUNNING backend: its start, what it logged about the RL checkpoint, the weights on disk, and the nightly cron's outcome and message, night by night since July. Starts, stops, loads and trains nothing.
           - healer-c7-selftest # SENDS 7 real Telegram messages marked DRILL, to the chat the trade cards go to. Proves the multi-timeframe alarm (healer C7) reaches the operator: loses a real client's connections, loses real MTF reads, and reads the real December outage, then checks Telegram's receipt for each page and that a worse state pages again. Own process, so the live lane's client is not touched; no DB write. Runs THIS REF's code, so it works before the code is deployed. PROD ONLY, ignores TARGET.
           - alert-delivery-audit # READ-ONLY (2026-12-13, operator L5). The question is not which severity tiers deliver but which alert PRODUCERS deliver, measured. Per saved backend log (one per container process, scripts/dump_container_log.sh) and the running container: every alert_admin call by level and message (digits as #), and for each critical one whether alert_routing then logged Telegram's message_id or a Telegram failure; every alert that fell to SMTP, which ends there when SMTP is unset. Host scripts: how many sends watchdog.sh / backup.sh / the brain cron attempted and what their logs can say about delivery. Prints counts and redacted message keys only, never raw lines (an httpx error line can hold the bot token). ~30s.
           - healer-c7-live-drill # SENDS 1 real Telegram message marked DRILL. Makes the RUNNING backend raise its own multi-timeframe alarm (healer C7) with the reading it has, and fails unless the log of that process shows the alarm and Telegram's receipt for it. healer-c7-selftest runs in its own process, so it cannot show this. Takes up to 6 minutes. PROD ONLY, ignores TARGET.
@@ -1702,6 +1703,84 @@ jobs:
               alarm | grep -A3 'mtf_health: DRILL' | grep -q 'message_id=[0-9]' || { echo 'FAIL: no Telegram receipt'; exit 1; }
               echo 'PASS: the running backend raised it and Telegram took it'
           DRILL
+              ;;
+            brain-status)
+              # READ-ONLY (2026-12-13, operator N1). The brain's state taken from
+              # the RUNNING backend and the host, not from config or docs: when
+              # the process started, what it logged about the RL checkpoint, the
+              # weights on disk, and what the nightly cron did and told the
+              # operator, night by night. Starts, stops, loads and trains nothing.
+              ssh -i ~/.ssh/hetzner_key "$USER_DEFAULTED@$HETZNER_HOST" bash -s <<'BRAIN'
+          set -u
+          R=$(mktemp); N=$(mktemp)
+          cat > "$R" <<'AWK'
+          {
+            s = $0
+            gsub(/bot[0-9]+:[A-Za-z0-9_-]+/, "bot<redacted>", s)
+            gsub(/[A-Za-z0-9_-][A-Za-z0-9_-][A-Za-z0-9_-][A-Za-z0-9_-][A-Za-z0-9_-][A-Za-z0-9_-][A-Za-z0-9_-][A-Za-z0-9_-][A-Za-z0-9_-][A-Za-z0-9_-][A-Za-z0-9_-][A-Za-z0-9_-][A-Za-z0-9_-][A-Za-z0-9_-][A-Za-z0-9_-][A-Za-z0-9_-][A-Za-z0-9_-][A-Za-z0-9_-][A-Za-z0-9_-][A-Za-z0-9_-][A-Za-z0-9_-][A-Za-z0-9_-][A-Za-z0-9_-][A-Za-z0-9_-][A-Za-z0-9_-][A-Za-z0-9_-][A-Za-z0-9_-][A-Za-z0-9_-][A-Za-z0-9_-][A-Za-z0-9_-]+/, "<long>", s)
+            print substr(s, 1, 220)
+          }
+          AWK
+          cat > "$N" <<'AWK'
+          # One line per night from the brain cron's own log lines.
+          {
+            d = substr($0, 2, 10); seen[d] = 1
+            if (index($0, "starting nightly retrain")) start[d] = 1
+            if (index($0, "training FAILED")) fail[d] = 1
+            if (index($0, "eval file not found")) noeval[d] = 1
+            if (index($0, "registration failed") || index($0, "register FAILED")) regfail[d] = 1
+            if (index($0, "Phase E")) phasee[d] = 1
+            if (index($0, "registered as rl_checkpoints.id=")) { m = $0; sub(/.*rl_checkpoints\.id=/, "", m); sub(/[^0-9].*/, "", m); ckid[d] = m }
+            if (index($0, "backend restarted")) restarted[d] = 1
+            if (index($0, "registered, NOT activated")) notact[d] = 1
+            if (index($0, "secrets unset")) unset_[d] = 1
+            if (index($0, "notify FAILED")) nfail[d] = 1
+          }
+          END {
+            n = 0
+            for (d in seen) days[++n] = d
+            # insertion sort; n is a few hundred at most
+            for (i = 2; i <= n; i++) { v = days[i]; j = i - 1; while (j > 0 && days[j] > v) { days[j + 1] = days[j]; j-- } days[j + 1] = v }
+            for (i = 1; i <= n; i++) {
+              d = days[i]
+              if (fail[d]) o = "training FAILED"
+              else if (noeval[d]) o = "eval missing"
+              else if (restarted[d]) o = "registered id=" ckid[d] ", backend RESTARTED, message: Brain is live"
+              else if (notact[d]) o = "registered id=" ckid[d] ", NOT activated, backend left running"
+              else if (phasee[d]) o = "registered id=" ckid[d] ", gate held or undecidable, no restart"
+              else if (start[d]) o = "started, no outcome line"
+              else o = "(no run line)"
+              msg = unset_[d] ? "NO message (secrets unset)" : (nfail[d] ? "message FAILED" : "message sent unless curl failed silently")
+              printf "  %s  %-75s | %s\n", d, o, msg
+              if (restarted[d] && !unset_[d] && !nfail[d]) { live++; mo[substr(d, 1, 7)]++; if (first == "") first = d; last = d }
+            }
+            printf "  'Brain is live' sent (restart nights with secrets set and no FAILED line): %d, first %s, last %s\n", live, first, last
+            for (m in mo) printf "    %s: %d\n", m, mo[m]
+          }
+          AWK
+          echo "=== the running backend"
+          docker inspect tr-backend --format '  created {{.Created}}  started {{.State.StartedAt}}  restarts {{.RestartCount}}'
+          echo "=== what it logged about the RL brain since it started (app.rl, brain_glue, the RL checkpoint load)"
+          P='app\.rl\.|brain_glue|RL checkpoint|equal-weight|load_rl_active_checkpoint'
+          docker logs --timestamps tr-backend 2>&1 | grep -aE "$P" | awk -f "$R" | head -40
+          echo "  matching lines: $(docker logs tr-backend 2>&1 | grep -acE "$P")"
+          C=/opt/trading-radar/backend/data/rl-cache
+          echo "=== weights on disk ($C on the host, /app/data/rl-cache in the container), newest 6"
+          ls -lt --time-style=+%Y-%m-%dT%H:%MZ "$C" 2>/dev/null | awk 'NR > 1 { print "  " $5, $6, $7 }' | head -6
+          echo "  files $(ls "$C" 2>/dev/null | wc -l), .pt $(ls "$C"/*.pt 2>/dev/null | wc -l), size $(du -sh "$C" 2>/dev/null | cut -f1)"
+          B=/var/log/trading-radar-brain-cron.log
+          echo "=== nightly brain cron since 2026-07-01, one line per night (the log is double-written; distinct lines)"
+          grep -a '^\[2026-' "$B" | awk '$0 >= "[2026-07-01"' | sort -u | awk -f "$N"
+          echo "=== the newest failed run: what training printed (redacted, last 15 distinct lines)"
+          s=$(grep -an 'starting nightly retrain' "$B" | tail -1 | cut -d: -f1)
+          f=$(grep -an 'training FAILED' "$B" | tail -1 | cut -d: -f1)
+          if [ -n "$s" ] && [ -n "$f" ] && [ "$f" -gt "$s" ]; then
+            sed -n "${s},${f}p" "$B" | grep -av '^\[' | grep -av '^    \[' | awk '!seen[$0]++' | tail -15 | awk -f "$R"
+          else
+            echo "  the newest run did not fail"
+          fi
+          rm -f "$R" "$N"
+          BRAIN
               ;;
             healer-c7-selftest)
               # This ref's code, unpacked beside the deployed app and removed
