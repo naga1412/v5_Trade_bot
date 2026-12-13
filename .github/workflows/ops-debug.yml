@@ -1791,40 +1791,73 @@ jobs:
           }
           AWK
           cat > "$N" <<'AWK'
-          # One line per night from the brain cron's own log lines.
-          {
-            d = substr($0, 2, 10); seen[d] = 1
-            if (index($0, "starting nightly retrain")) start[d] = 1
-            if (index($0, "training FAILED")) fail[d] = 1
-            if (index($0, "eval file not found")) noeval[d] = 1
-            if (index($0, "registration failed") || index($0, "register FAILED")) regfail[d] = 1
-            if (index($0, "Phase E")) phasee[d] = 1
-            if (index($0, "registered as rl_checkpoints.id=")) { m = $0; sub(/.*rl_checkpoints\.id=/, "", m); sub(/[^0-9].*/, "", m); ckid[d] = m }
-            if (index($0, "backend restarted")) restarted[d] = 1
-            if (index($0, "registered, NOT activated")) notact[d] = 1
-            if (index($0, "secrets unset")) unset_[d] = 1
-            if (index($0, "notify FAILED")) nfail[d] = 1
-          }
-          END {
-            n = 0
-            for (d in seen) days[++n] = d
-            # insertion sort; n is a few hundred at most
-            for (i = 2; i <= n; i++) { v = days[i]; j = i - 1; while (j > 0 && days[j] > v) { days[j + 1] = days[j]; j-- } days[j + 1] = v }
-            for (i = 1; i <= n; i++) {
-              d = days[i]
-              if (fail[d]) o = "training FAILED"
-              else if (noeval[d]) o = "eval missing"
-              else if (restarted[d]) o = "registered id=" ckid[d] ", backend RESTARTED, message: Brain is live"
-              else if (notact[d]) o = "registered id=" ckid[d] ", NOT activated, backend left running"
-              else if (phasee[d]) o = "registered id=" ckid[d] ", gate held or undecidable, no restart"
-              else if (start[d]) o = "started, no outcome line"
-              else o = "(no run line)"
-              msg = unset_[d] ? "NO message (secrets unset)" : (nfail[d] ? "message FAILED" : "message sent unless curl failed silently")
-              printf "  %s  %-75s | %s\n", d, o, msg
-              if (restarted[d] && !unset_[d] && !nfail[d]) { live++; mo[substr(d, 1, 7)]++; if (first == "") first = d; last = d }
+          # One line per RUN of the cron script, keyed on the run's own start line, so a
+          # day with two runs (a 03:30Z failure, then a manual re-run) prints two lines.
+          # The outcome is register_brain.py's own word; the message is the one the
+          # branch that ran sends. Telegram's HTTP 200 is the API accepting the message,
+          # not delivery to a phone.
+          function flush(   o, m, dl) {
+            if (k == "") return
+            if (fail) o = "training FAILED"
+            else if (noeval) o = "eval file missing"
+            else if (regfail) o = "register returned no id"
+            else if (act) o = "id=" id " registered+activated"
+            else if (held) o = "id=" id " gate_held"
+            else if (undec) o = "id=" id " gate_undecidable"
+            else if (id != "") o = "id=" id " registered is_active=" ia
+            else o = "no outcome line"
+            if (rs) o = o ", backend RESTARTED"
+            if (rsf) o = o ", restart FAILED"
+            if (fail) m = "training failed"
+            else if (noeval) m = "eval JSON missing"
+            else if (regfail) m = "registration failed"
+            else if (held) m = "gate_held"
+            else if (undec) m = "gate_undecidable"
+            else if (rs) m = "activated + backend restarted. Brain is live."
+            else if (rsf) m = "activated but restart FAILED"
+            else if (na) m = "registered, NOT activated"
+            else m = "(no message line)"
+            if (unset) dl = "not sent: secrets unset"
+            else if (nf) dl = "Telegram REJECTED"
+            else if (k < "2026-08-05") dl = "curl result unlogged before 08-05"
+            else dl = "Telegram API 200"
+            printf "  %s  %-52s | %s [%s]\n", k, o, m, dl
+            runs++
+            if (rs && !unset && !nf) {
+              live++; if (!act) unact++
+              mo[substr(k, 1, 7)]++; if (first == "") first = k; last = k
             }
-            printf "  'Brain is live' sent (restart nights with secrets set and no FAILED line): %d, first %s, last %s\n", live, first, last
-            for (m in mo) printf "    %s: %d\n", m, mo[m]
+          }
+          index($0, "starting nightly retrain") {
+            t = substr($0, 2, 20)
+            if (t == k) next
+            flush()
+            if (t < "2026-07-01") { k = ""; next }
+            k = t; id = ""; ia = "?"
+            fail = noeval = regfail = act = held = undec = rs = rsf = na = unset = nf = 0
+            next
+          }
+          k == "" { next }
+          index($0, "training FAILED") { fail = 1 }
+          index($0, "eval file not found") { noeval = 1 }
+          index($0, "did not return a checkpoint id") { regfail = 1 }
+          index($0, "registered+activated") { act = 1 }
+          index($0, "gate_held:") { held = 1 }
+          index($0, "gate_undecidable:") { undec = 1 }
+          index($0, "backend restarted") { rs = 1 }
+          index($0, "backend restart failed") { rsf = 1 }
+          index($0, "registered, NOT activated") { na = 1 }
+          index($0, "secrets unset") { unset = 1 }
+          index($0, "notify FAILED") { nf = 1 }
+          index($0, "registered as rl_checkpoints.id=") { id = $0; sub(/.*rl_checkpoints\.id=/, "", id); sub(/[^0-9].*/, "", id) }
+          index($0, "registered RL id=") && index($0, "is_active=") { ia = $0; sub(/.*is_active=/, "", ia); sub(/[^A-Za-z].*/, "", ia) }
+          END {
+            flush()
+            printf "  runs since 2026-07-01: %d\n", runs
+            printf "  'Brain is live' sent (backend restarted, secrets set, no notify FAILED): %d, first %s, last %s\n", live, first, last
+            printf "    of which register_brain had NOT activated anything: %d\n", unact
+            for (x in mo) printf "    %s: %d\n", x, mo[x] | "sort"
+            close("sort")
           }
           AWK
           echo "=== the running backend"
@@ -1838,8 +1871,8 @@ jobs:
           ls -lt --time-style=+%Y-%m-%dT%H:%MZ "$C" 2>/dev/null | awk 'NR > 1 { print "  " $5, $6, $7 }' | head -6
           echo "  files $(ls "$C" 2>/dev/null | wc -l), .pt $(ls "$C"/*.pt 2>/dev/null | wc -l), size $(du -sh "$C" 2>/dev/null | cut -f1)"
           B=/var/log/trading-radar-brain-cron.log
-          echo "=== nightly brain cron since 2026-07-01, one line per night (the log is double-written; distinct lines)"
-          grep -a '^\[2026-' "$B" | awk '$0 >= "[2026-07-01"' | sort -u | awk -f "$N"
+          echo "=== nightly brain cron since 2026-07-01, one line per run (the log is double-written; repeated start lines are one run)"
+          awk -f "$N" "$B"
           echo "=== the newest failed run: what training printed (redacted, last 15 distinct lines)"
           s=$(grep -an 'starting nightly retrain' "$B" | tail -1 | cut -d: -f1)
           f=$(grep -an 'training FAILED' "$B" | tail -1 | cut -d: -f1)
