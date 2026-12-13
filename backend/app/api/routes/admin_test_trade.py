@@ -179,6 +179,7 @@ async def open_test_trade(
         layer_summary={"test_trade": {"note": "admin smoke test"}},
         inputs_hash=f"test-trade-{body.symbol}-{body.direction}",
         funding_rate_daily=0.0,
+        mtf_expected=False,   # no prediction behind it, so no MTF read
     )
 
     # Synthesize the UserContext directly — bypasses build_user_context's

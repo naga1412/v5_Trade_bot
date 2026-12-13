@@ -3,9 +3,13 @@
 Locks in spec §4.2:
   - gate fires when ``mtf_agreement < MTF_MIN_AGREEMENT_1H``
   - gate passes when agreement ≥ threshold
-  - ``mtf_agreement=None`` → gate PASSES (PR1 fail-open, R6)
+  - no MTF read expected (the manual test trade) → gate PASSES
   - ``MTF_MIN_AGREEMENT_1H=0`` → any agreement passes (rollback path, §8)
   - higher-TF veto fires only when 1d AND 1w both oppose the signal
+
+No proposal here sets ``mtf_expected``, so nothing counts as unread. What
+happens when a read that was expected goes missing is in
+``test_dispatcher_mtf_unread.py``.
 """
 from __future__ import annotations
 
@@ -58,8 +62,7 @@ def test_gate_passes_when_agreement_equals_threshold() -> None:
     assert _apply_mtf_gate(p, _settings(min_agreement=3)) is None
 
 
-def test_gate_passes_when_agreement_is_none_fail_open() -> None:
-    """PR1 compute returned None (cold cache, fetch failure) → gate PASSES."""
+def test_gate_passes_when_no_mtf_read_was_expected() -> None:
     p = _make_proposal(mtf_agreement=None)
     assert _apply_mtf_gate(p, _settings()) is None
 
@@ -96,8 +99,7 @@ def test_higher_tf_veto_disabled_by_flag() -> None:
     assert _apply_mtf_gate(p, _settings(higher_tf_veto=False)) is None
 
 
-def test_higher_tf_veto_no_directions_fails_open() -> None:
-    """mtf_directions=None → veto cannot evaluate → fail-open."""
+def test_higher_tf_veto_passes_when_no_mtf_read_was_expected() -> None:
     p = _make_proposal(direction="LONG", mtf_agreement=5, mtf_directions=None)
     assert _apply_mtf_gate(p, _settings(higher_tf_veto=True)) is None
 
@@ -122,9 +124,8 @@ def test_higher_tf_veto_short_partial_does_not_fire() -> None:
     assert _apply_mtf_gate(p, _settings(higher_tf_veto=True)) is None
 
 
-def test_higher_tf_veto_missing_keys_treats_as_zero() -> None:
-    """When 1d / 1w keys are missing from mtf_directions, they default to 0
-    (neutral) — neither positive nor negative → veto never fires."""
+def test_higher_tf_veto_missing_keys_do_not_fire_it() -> None:
+    """A veto needs 1d and 1w both READ and against."""
     p = _make_proposal(
         direction="LONG", mtf_agreement=5,
         mtf_directions={"5m": 1, "15m": 1},  # 1d, 1w missing

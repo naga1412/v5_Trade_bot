@@ -13,6 +13,7 @@ The original `TokenBucket` is kept verbatim - it's the primitive. SP-3 adds:
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -139,6 +140,7 @@ class RateLimitedClient:
         sync_header: str | None = None,
         sync_capacity: float | None = None,
         raise_on_exhaust: bool = False,
+        max_concurrency: int | None = None,
     ) -> None:
         if "default" not in buckets:
             raise ValueError("buckets must contain a 'default' bucket")
@@ -149,6 +151,14 @@ class RateLimitedClient:
         self.sync_header = sync_header
         self.sync_capacity = sync_capacity
         self.raise_on_exhaust = raise_on_exhaust
+        # Set it to the pool's max_connections and no request ever queues
+        # INSIDE the pool -- see mtf_confluence.get_rate_client for what
+        # queueing there costs. None means uncapped.
+        self.max_concurrency = max_concurrency
+        self._slots: contextlib.AbstractAsyncContextManager[Any] = (
+            asyncio.Semaphore(max_concurrency)
+            if max_concurrency is not None else contextlib.nullcontext()
+        )
 
     def _resolve_weight(
         self, *, endpoint_key: str, weight: int | None,
@@ -173,7 +183,8 @@ class RateLimitedClient:
             )
 
         await bucket.acquire(weight=w)
-        response = await self.http.request(method, url, **httpx_kwargs)
+        async with self._slots:
+            response = await self.http.request(method, url, **httpx_kwargs)
 
         # Header sync (Binance): authoritative used-weight overrides our local count.
         if self.sync_header and self.sync_capacity is not None:

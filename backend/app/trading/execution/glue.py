@@ -137,8 +137,7 @@ def _parse_mtf_directions_json(raw: str | None) -> dict[str, int] | None:
     Fail-open: returns None on None input AND on parse failure (with a
     WARNING log). A malformed JSON column must NEVER poison dispatch —
     the dispatcher gate that consumes the parsed dict treats None as
-    "no MTF direction data" and passes through (matches the PR1
-    `mtf_agreement is None` fail-open contract).
+    "no timeframe was read", and decides on that basis.
 
     Rejects non-dict roots (list, scalar) — the watchdog can drill into
     the log; the gate stays unbiased.
@@ -275,6 +274,7 @@ def proposal_from_prediction(
         mtf_agreement=mtf_agreement,
         mtf_dominant_tf=mtf_dominant_tf,
         mtf_directions=_parse_mtf_directions_json(mtf_directions_json),
+        mtf_expected=True,
         entry_score=pred_score,
         layer2_direction=layer2_direction,
         layer2_confidence=layer2_confidence,

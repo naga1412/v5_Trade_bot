@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from unittest.mock import AsyncMock, patch
 
+import httpx
 import pytest
 
 from app.ops import alert_routing
@@ -129,3 +130,21 @@ async def test_smtp_exception_does_not_propagate(
     ):
         result = await alert_routing.alert_admin("test", level="critical")
     assert result is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "body", [b"", b"<html>", b"[]", b'{"ok":true}', b'{"ok":true,"result":7}'],
+)
+async def test_a_message_telegram_took_counts_as_sent_whatever_its_reply_says(
+    body: bytes, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Raising after a 200 would send the same message again every tick."""
+    real = httpx.AsyncClient
+    monkeypatch.setattr(
+        alert_routing.httpx, "AsyncClient",
+        lambda **k: real(transport=httpx.MockTransport(
+            lambda _: httpx.Response(200, content=body),
+        )),
+    )
+    assert await alert_routing._send_telegram("t", "1", "hello") is True
