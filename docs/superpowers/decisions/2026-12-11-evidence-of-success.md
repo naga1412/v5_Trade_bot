@@ -62,7 +62,7 @@ This is rule 2 applied to analysis, set by the operator on 13 December. A
 reported number is a reading. Its preconditions are the conditions under which
 it means what it seems to mean. The code-side instances above are checks that
 reported success they had not measured. These are numbers carried past the
-population or conditions they were measured on. Five in three days, made by
+population or conditions they were measured on. Six in three days, made by
 both sides of the exchange:
 
 | Number | Read as | The precondition it needed | What was true |
@@ -72,11 +72,21 @@ both sides of the exchange:
 | corr(cards a day, pairs) = −0.16 (11 Dec) | fleet drift cannot move the 21.3 cards a day | measured at 15m, within one regime | a raw 1h correlation over 51 weekdays, not controlled for regime. Fleet drift's effect on 15m volume is unmeasured (#632) |
 | dedup suppression 24 of 40 = 60% (12 Dec) | a ratio of 0.71 against the replay's 44%, so about 15 cards a day, and the bar question reopens | count only after hour 12, when 1h cards sent before the flip no longer suppress 15m ones. This was written down before the flip, on 11 December | 14 of the 24 were 1h carry-over. A cooldown holding only 15m cards gives 17 of 40 = 42.5%, against the replay's 44.1%. The revision was retracted on 13 December |
 | the liquidity re-check drops "about 16%" (12 Dec) | the share of cards the re-check removes | the denominator must be the population the drops came from | 3 drops ÷ 16 cards sent. Drops over survivors is not a rate. 3 of the 59 bars that cleared 0.48 is 5.1% |
+| Telegram message_id 6689 for the live MTF-alarm drill (12 Dec) | F1 closed: the running backend's alarm reaches the operator | delivery must be seen on the phone. A message_id is Telegram's API accepting the message, a server-side send confirmation: the attempt, not the goal state | nobody had checked the phone. F1 is provisionally closed until someone does. #629, whose gate needed F1 closed, shipped on 13 December on this reading |
 
 The dedup row shows how it happens. The precondition had been written in
 advance. The probe printed the carry-over line. The rate was still handed over
 whole, and the inference was built on that. **Whoever reports a rate splits it
 by its stated precondition, or says plainly that it is unsplit.**
+
+The F1 row is the same mistake made with a receipt instead of a rate. The
+operator recorded F1 closed on message 6689, and the trial read had reported
+"F1 CLOSED" on the same id. Both took the API's acceptance for delivery. A
+receipt says Telegram has the message. Only someone looking at the phone can
+say the operator got it. Every delivery claim in this project rests on
+receipts, including the 879 signal cards of the 30 days to 13 December; none
+has been checked against the
+phone.
 
 ## Still broken, 11 December 2026
 
