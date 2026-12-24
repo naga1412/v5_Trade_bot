@@ -1891,6 +1891,12 @@ jobs:
               # near 03:00Z. Kernel records say whether the host ran out of memory.
               ssh -i ~/.ssh/hetzner_key "$USER_DEFAULTED@$HETZNER_HOST" bash -s <<'CRASH'
           set -u
+          echo "== watchdog.sh, last ticks"
+          tail -400 /var/log/trading-radar-watchdog.log | grep -aE 'DONE|EVENT|telegram|NEW|RESOLVED' | awk '!s[$0]++' | tail -8 | cut -c1-200
+          cat /var/lib/trading-radar/backend-restarts 2>/dev/null | cut -c1-20,60-140
+          grep -c backend-restarted /opt/trading-radar/scripts/watchdog.sh
+          docker ps --format '{{.Names}} {{.Status}}' | grep staging
+          free -m
           C=tr-backend
           echo "== docker state"
           docker inspect -f 'restarts={{.RestartCount}} started={{.State.StartedAt}} finished={{.State.FinishedAt}} exit={{.State.ExitCode}} oomkilled={{.State.OOMKilled}} memlimit={{.HostConfig.Memory}}' $C
