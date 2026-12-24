@@ -1906,8 +1906,8 @@ jobs:
           echo "== backend rss now"; docker stats --no-stream --format '{{.Name}} {{.MemUsage}} {{.MemPerc}}'
           echo "== workers the in-process watchdog called DEAD, 12-13 to now"
           { zcat /var/backups/trading-radar/container-logs/tr-backend_20261213T*_to_20261224T*; zcat /var/backups/trading-radar/container-logs/tr-backend_20261224T07*; docker logs -t $C 2>&1; } \
-            | grep -aE '^[^ ]* *(  )?- |action=' | grep -aE 'action=|stale|heartbeat_error' | grep -avE 'https?:|bot[0-9]' \
-            | sed -E 's/^([0-9-]{10})T[^ ]* /\1 /; s/[0-9.]+s/Ns/g; s/streak[= ][0-9]+/streak N/g' | cut -c1-170 | sort | uniq -c | sort -rn | head -40
+            | sed -nE 's/^([0-9-]{10})T[^ ]* +- ([a-z0-9_]+): ([a-z_]+) .*max=([0-9]+)s\) action=([A-Za-z_-]+).*/\2 \3 max=\4 \5 \1/p' \
+            | sort | uniq -c | awk '{k=$2" "$3" "$4" "$5; n[k]+=$1; if(!f[k])f[k]=$6; l[k]=$6} END{for(k in n)print n[k],k,f[k],"to",l[k]}' | sort -rn | head -30
           R='s/[0-9]{6,}:[A-Za-z0-9_-]{20,}/<token>/g'
           echo "== host watchdog messages since 12-13 (it keeps no message ids)"
           grep -aE '^\[2026-12-(1[3-9]|2[0-9])T' /var/log/trading-radar-watchdog.log \
