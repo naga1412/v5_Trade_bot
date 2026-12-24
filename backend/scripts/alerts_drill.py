@@ -6,8 +6,9 @@ then is the message looked for, with Telegram's receipt:
 1. a worker stops reporting: one message, none while it stays stopped, and
    another when a second worker stops;
 2. every live pair goes stale (healer C3): a warning, then a critical one;
-3. the audit chain of live_trades, broken in prod since May: silent on an
-   ordinary night, a message on a Monday.
+3. a row of live_trades is altered, in this process's memory only: a break no
+   night has recorded is a message at once, one already recorded is silent on
+   an ordinary night and a message on a Monday.
 
 It runs in its own process and changes nothing in the database. The workers it
 stops and restarts are its own.
@@ -25,6 +26,7 @@ from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from app.db import audit_verify  # noqa: E402
 from app.healer import detectors, runner  # noqa: E402
 from app.ops import verifier_scheduler, worker_supervisor, worker_watchdog  # noqa: E402
 from app.ops.worker_registry import WorkerSpec  # noqa: E402
@@ -74,6 +76,7 @@ async def main() -> int:
     verifier_scheduler.alert_admin = alert  # type: ignore[assignment]
     runner.record_finding = nothing  # type: ignore[assignment]
     verifier_scheduler._record_violation = nothing  # type: ignore[assignment]
+    verifier_scheduler._record_run = nothing  # type: ignore[assignment]
     runner._DETECTORS = ((
         "C3", detectors.detect_per_symbol_prediction_freshness,
     ),)
@@ -81,7 +84,7 @@ async def main() -> int:
     verifier_scheduler._tables_to_verify = lambda: ("live_trades",)  # type: ignore[assignment]
 
     await phone.alert(
-        "DRILL starting: the next 5 messages test alarms that used to reach "
+        "DRILL starting: the next 6 messages test alarms that used to reach "
         "nobody. Nothing is wrong with the bot.", level="critical",
     )
 
@@ -114,13 +117,24 @@ async def main() -> int:
     print("3. a broken audit chain")
     async with sessions() as s:
         chain = await verifier_scheduler.verify_chain(s, "live_trades")
-    check("  (it is broken)", not chain.ok)
+    check("  (it is intact)", chain.ok and chain.last_id > 1, chain)
+    real, altered = audit_verify.expected_hash, chain.last_id
+
+    def expected_hash(table: str, row: dict[str, Any], **k: Any) -> str:
+        if row["id"] == altered:
+            row = {**row, "symbol": "ALTERED"}
+        return real(table, row, **k)
+
+    audit_verify.expected_hash = expected_hash
     night = verifier_scheduler._check_all_chains
-    await expect("silent on an ordinary night", night(sessions, now=TUESDAY))
-    await expect("said on a Monday", night(sessions, now=MONDAY), "live_trades from row")
+    await expect("a new break is said at once", night(sessions, now=TUESDAY),
+                 f"live_trades from row {altered}")
+    altered = 1  # recorded every night until 24 December
+    await expect("a known one is silent on an ordinary night", night(sessions, now=TUESDAY))
+    await expect("said on a Monday", night(sessions, now=MONDAY), "live_trades from row 1")
 
     await phone.alert(
-        "DRILL over: you should have had 5 messages since the one that said "
+        "DRILL over: you should have had 6 messages since the one that said "
         "it was starting.", level="critical",
     )
     lost = [m for m, receipt in phone.sent if receipt is None]

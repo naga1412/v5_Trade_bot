@@ -70,6 +70,13 @@ async def chained_predictions_factory() -> Any:
             "jwt_sub TEXT, "
             "request_path TEXT)"
         ))
+        await conn.execute(sa.text(
+            "CREATE TABLE check_events ("
+            "id INTEGER PRIMARY KEY AUTOINCREMENT, check_name TEXT, "
+            "check_kind TEXT, status TEXT, granularity TEXT, bucket_date TEXT, "
+            "subject TEXT, observed_count INTEGER, detail TEXT, "
+            "first_seen_at TEXT, last_seen_at TEXT)"
+        ))
     factory = async_sessionmaker(
         engine, class_=AsyncSession, expire_on_commit=False,
     )

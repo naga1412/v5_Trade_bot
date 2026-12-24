@@ -90,5 +90,7 @@ DATABASE_URL=sqlite+aiosqlite:///:memory: REDIS_URL=redis://x ENV=test \
 
 ## verify_audit_replay.py
 
-Replay-identity verification for all 7 hash-chained tables. Runs against a live
-Postgres instance (set `DATABASE_URL`). Used via the ops-debug probe.
+Runs the nightly audit's own check (`app.db.audit_verify`) over every
+hash-chained table, read-only, and prints rows, breaks, time and memory growth.
+Run it with the ops-debug probe `audit-replay-verify`, which uses a separate
+container capped at 600 MB and the code of the branch it is dispatched from.

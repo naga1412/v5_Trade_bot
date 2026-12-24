@@ -1,13 +1,17 @@
-"""Nightly audit chain verifier loop. Runs at 03:00 UTC.
+"""Nightly audit chain verifier loop. Runs at 03:05 UTC.
+
+03:00 itself is a bar close, when every pair is being scored.
 
 For each iteration:
-    sleep until the next 03:00 UTC
+    sleep until the next 03:05 UTC
     open a session
     for each table in HASH_PAYLOAD_COLUMNS:
         result = verify_chain(session, table)   # whitelist-native path
         if not result.ok:
             log.error
             INSERT into auth_violations (attempted_email='system', reason=...)
+    record the run in check_events, which healer C9 reads: it pages when no
+        run has finished for 26 hours
     alert_admin(...) if any of those is new, or it is Monday
 
 Errors during one table's verify don't abort the rest of the round, but they
@@ -48,13 +52,15 @@ import asyncio
 import logging
 from collections.abc import Awaitable, Callable, Iterable
 from datetime import UTC, datetime, timedelta
+from typing import Literal
 
 import sqlalchemy as sa
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.db.audit import HASH_PAYLOAD_COLUMNS
-from app.db.audit_verify import verify_chain
+from app.db.audit_verify import VerifyResult, verify_chain
 from app.ops.alert_routing import alert_admin
+from app.ops.check_events import record_event
 from app.ops.heartbeat import record_heartbeat
 
 log = logging.getLogger(__name__)
@@ -63,6 +69,11 @@ log = logging.getLogger(__name__)
 WORKER_NAME: str = "audit_verifier_task"
 
 DEFAULT_VERIFIER_HOUR_UTC: int = 3
+VERIFIER_MINUTE: int = 5
+
+# One check_events row per run. status 'error' means a table was not checked, so
+# the run did not finish.
+RUN_CHECK_NAME: str = "audit_chain_run"
 
 
 def _tables_to_verify() -> Iterable[str]:
@@ -78,15 +89,15 @@ def _tables_to_verify() -> Iterable[str]:
 # Adapted from SP-1 app.shadow.universe_refresh.seconds_until_next_utc — copied
 # locally rather than imported so the two daemons evolve independently. Renamed
 # to seconds_until_next_utc_hour to match the SP-7 plan's API contract.
-def seconds_until_next_utc_hour(hour: int, now: datetime) -> int:
-    """Return integer seconds from ``now`` until the next UTC ``hour``.
+def seconds_until_next_utc_hour(hour: int, now: datetime, minute: int = 0) -> int:
+    """Return integer seconds from ``now`` until the next UTC ``hour:minute``.
 
     Naive datetimes are interpreted as UTC. If ``now`` already sits exactly at
     the target hour, the next occurrence is 24h away — never zero, so the
     caller never busy-loops.
     """
     now = now.replace(tzinfo=UTC) if now.tzinfo is None else now.astimezone(UTC)
-    target = now.replace(hour=hour, minute=0, second=0, microsecond=0)
+    target = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
     if target <= now:
         target = target + timedelta(days=1)
     delta = target - now
@@ -110,6 +121,30 @@ async def _record_violation(
         {"e": "system", "r": f"audit_chain_broken:{table}:{row_id}"},
     )
     await session.commit()
+
+
+async def _record_run(
+    session_factory: async_sessionmaker[AsyncSession],
+    results: dict[str, VerifyResult], unchecked: list[str],
+) -> None:
+    status: Literal["ok", "violation", "error"] = "ok"
+    if any(not r.ok for r in results.values()):
+        status = "violation"
+    if unchecked:
+        status = "error"
+    async with session_factory() as session:
+        await record_event(
+            session, RUN_CHECK_NAME, kind="probe", status=status,
+            detail={
+                "finished_at": datetime.now(UTC).isoformat(),
+                "tables": {
+                    t: {"rows": r.rows_checked, "last_id": r.last_id, "broken": r.broken}
+                    for t, r in results.items()
+                },
+                "not_checked": unchecked,
+            },
+        )
+        await session.commit()
 
 
 async def _recorded_before(session: AsyncSession, *, table: str, row_id: int) -> bool:
@@ -141,11 +176,13 @@ async def _check_all_chains(
     """
     broken: list[str] = []
     unchecked: list[str] = []
+    results: dict[str, VerifyResult] = {}
     new = False
     for table in _tables_to_verify():
         try:
             async with session_factory() as session:
                 result = await verify_chain(session, table)
+                results[table] = result
                 if result.ok:
                     log.info(
                         "audit verifier ok: %s rows_checked=%d",
@@ -156,7 +193,7 @@ async def _check_all_chains(
                 log.error(
                     "audit chain BROKEN at %s row %s "
                     "(checked=%d, violations=%d)",
-                    table, row, result.rows_checked, len(result.violations),
+                    table, row, result.rows_checked, result.broken,
                 )
                 broken.append(f"{table} from row {row}")
                 new |= not await _recorded_before(session, table=table, row_id=row)
@@ -164,6 +201,12 @@ async def _check_all_chains(
         except Exception:  # noqa: BLE001
             log.exception("audit verifier crashed for %s", table)
             unchecked.append(table)
+
+    try:
+        await _record_run(session_factory, results, unchecked)
+    except Exception:  # noqa: BLE001
+        log.exception("audit verifier: could not record the run")
+        unchecked.append("the record of this run")
 
     summary = "Audit chain broken: " + "; ".join(broken)
     monday = (now or datetime.now(UTC)).weekday() == 0
@@ -189,7 +232,9 @@ async def run_audit_verifier_loop(
     now_fn = _now if _now is not None else lambda: datetime.now(UTC)
 
     while True:
-        wait_s = seconds_until_next_utc_hour(wake_at_utc_hour, now_fn())
+        wait_s = seconds_until_next_utc_hour(
+            wake_at_utc_hour, now_fn(), VERIFIER_MINUTE,
+        )
         await _sleep(float(wait_s))
         from app.ops import pause_state
         if await pause_state.is_paused():
@@ -227,6 +272,8 @@ def start_audit_verifier_task(
 
 __all__ = [
     "DEFAULT_VERIFIER_HOUR_UTC",
+    "RUN_CHECK_NAME",
+    "VERIFIER_MINUTE",
     "_check_all_chains",
     "_tables_to_verify",
     "run_audit_verifier_loop",
