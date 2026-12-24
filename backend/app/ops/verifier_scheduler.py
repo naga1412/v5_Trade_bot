@@ -251,6 +251,11 @@ async def run_audit_verifier_loop(
         # next 24h until the container restarts. Matches the pattern used
         # by every other nightly worker (news_cleanup, intermarket_cleanup).
         try:
+            # The watchdog restarts a stale worker every five minutes, which
+            # would cancel this run. This beat stops it being stale.
+            await record_heartbeat(
+                session_factory, WORKER_NAME, status="in_progress",
+            )
             await _check_all_chains(session_factory)
             await record_heartbeat(
                 session_factory, WORKER_NAME, status="ok",
