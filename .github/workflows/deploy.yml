@@ -85,7 +85,9 @@ jobs:
              git fetch --all && \
              git checkout main && \
              git reset --hard origin/main && \
-             docker compose up -d --build && \
+             docker compose build && \
+             ( timeout 300 bash scripts/dump_container_log.sh tr-backend || echo '::warning::backend log NOT saved before this deploy recreated the container' ) && \
+             docker compose up -d && \
              docker compose exec -T backend alembic upgrade head && \
              echo '--- backend health POLL (up to 180s) ---' && \
              HEALTHY=0 && \

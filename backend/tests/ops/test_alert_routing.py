@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from unittest.mock import AsyncMock, patch
 
+import httpx
 import pytest
 
 from app.ops import alert_routing
@@ -73,25 +74,30 @@ async def test_critical_falls_to_log_when_both_unavailable(
 
 
 @pytest.mark.asyncio
-async def test_warning_skips_telegram_uses_smtp(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize("level", ["critical", "warning", "a typo"])
+async def test_everything_but_info_reaches_the_phone(
+    monkeypatch: pytest.MonkeyPatch, level: str,
 ) -> None:
-    """Warning level skips Telegram to avoid alert spam — SMTP only."""
+    """Email was never set up, so "warning" used to reach nobody."""
     monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "test-token")
     monkeypatch.setenv("TELEGRAM_CHAT_ID", "12345")
+    tg = AsyncMock(return_value=True)
+    with patch("app.ops.alert_routing._send_telegram", new=tg):
+        assert await alert_routing.alert_admin("pool is dead", level=level)
+    assert tg.await_args.args[2] == f"[{level.upper()}] pool is dead"
 
-    tg_mock = AsyncMock(return_value=True)
-    with patch(
-        "app.ops.alert_routing._send_telegram", new=tg_mock,
-    ), patch(
-        "app.ops.alerts.alert_admin",
-        new=AsyncMock(return_value=True),
+
+@pytest.mark.asyncio
+async def test_info_stays_in_the_log(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "test-token")
+    monkeypatch.setenv("TELEGRAM_CHAT_ID", "12345")
+    tg, smtp = AsyncMock(return_value=True), AsyncMock(return_value=True)
+    with patch("app.ops.alert_routing._send_telegram", new=tg), patch(
+        "app.ops.alerts.alert_admin", new=smtp,
     ):
-        result = await alert_routing.alert_admin(
-            "minor blip", level="warning",
-        )
-    assert result is True
-    tg_mock.assert_not_called()
+        assert await alert_routing.alert_admin("all well", level="info") is False
+    tg.assert_not_called()
+    smtp.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -129,3 +135,21 @@ async def test_smtp_exception_does_not_propagate(
     ):
         result = await alert_routing.alert_admin("test", level="critical")
     assert result is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "body", [b"", b"<html>", b"[]", b'{"ok":true}', b'{"ok":true,"result":7}'],
+)
+async def test_a_message_telegram_took_counts_as_sent_whatever_its_reply_says(
+    body: bytes, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Raising after a 200 would send the same message again every tick."""
+    real = httpx.AsyncClient
+    monkeypatch.setattr(
+        alert_routing.httpx, "AsyncClient",
+        lambda **k: real(transport=httpx.MockTransport(
+            lambda _: httpx.Response(200, content=body),
+        )),
+    )
+    assert await alert_routing._send_telegram("t", "1", "hello") is True

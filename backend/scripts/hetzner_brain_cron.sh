@@ -143,7 +143,7 @@ if echo "$REGISTER_OUT" | grep -q 'gate_held:'; then
   notify "🧠" "candidate ${VERSION} (id=${CKPT_ID}) registered but gate_held: Sharpe did not beat champion by >5%. Manual PATCH to activate if desired."
 elif echo "$REGISTER_OUT" | grep -q 'gate_undecidable:'; then
   notify "🧠" "candidate ${VERSION} (id=${CKPT_ID}) registered but gate_undecidable: champion Sharpe missing; manual review required."
-else
+elif echo "$REGISTER_OUT" | grep -qF 'registered+activated'; then
   # Checkpoint was activated (bootstrap or gate_passed). Restart backend so
   # the new policy loads from DB on the next startup.
   log "▶ restarting backend to load id=${CKPT_ID}"
@@ -154,6 +154,13 @@ else
     log "✗ backend restart failed; manual restart required"
     notify "⚠️" "candidate ${VERSION} (id=${CKPT_ID}) activated but backend restart FAILED. Run: docker compose restart backend"
   fi
+else
+  # Only register_brain.py saying it activated means activated. This branch
+  # used to be the restart, so when #571 added bootstrap_blocked -- no
+  # champion, nothing activated -- every successful night restarted prod and
+  # told the operator "Brain is live".
+  log "✓ id=${CKPT_ID} registered, NOT activated; backend left running"
+  notify "🧠" "candidate ${VERSION} (id=${CKPT_ID}) registered, NOT activated (no champion to beat, or an outcome this script does not know). Backend not restarted."
 fi
 
 log "▶ done"

@@ -258,9 +258,12 @@ max-concurrent check inside `dispatch()`. Three helpers, called in order:
 1. **`_apply_mtf_gate(proposal, settings)`** — pure, no I/O. Blocks
    when `proposal.mtf_agreement < settings.MTF_MIN_AGREEMENT_1H` OR
    when the higher-TF veto fires (1d AND 1w both opposite to
-   `proposal.direction` AND `MTF_HIGHER_TF_VETO=True`). Fail-open:
-   `mtf_agreement=None` (PR1 compute failure) passes;
-   `MTF_MIN_AGREEMENT_1H=0` is the env-var rollback path.
+   `proposal.direction` AND `MTF_HIGHER_TF_VETO=True`).
+   `MTF_MIN_AGREEMENT_1H=0` is the env-var rollback path. A timeframe
+   that could not be read is unknown, not a 0 vote: when the unread ones
+   could change the answer, the card is withheld as `blocked_mtf_unread`
+   and the operator is messaged (2026-12-11; `MTF_UNREAD_BLOCKS=false`
+   restores the old fail-open behaviour).
 
 2. **`_apply_short_safety_gates(proposal, settings, session)`** —
    one DB-read when `SHORT_VETO_HIGH_BORROW=True` AND

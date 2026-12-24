@@ -299,8 +299,13 @@ async def test_compute_mtf_confluence_all_chop_dominant_is_none() -> None:
 
 @pytest.mark.asyncio
 @respx.mock
-async def test_compute_mtf_confluence_partial_failure_fail_open() -> None:
-    """One TF timeout doesn't kill result; failed TF recorded as 0 vote."""
+async def test_compute_mtf_confluence_partial_failure_is_absent_not_a_zero_vote() -> None:
+    """One TF timeout doesn't kill the result, and does not vote.
+
+    Until 2026-12-11 the failed timeframe was recorded as 0, which every
+    reader downstream took for "this timeframe disagrees". Absent is the only
+    way to tell them apart.
+    """
     _KLINE_CACHE.clear()
 
     def _selective_route(request: httpx.Request) -> Response:
@@ -313,9 +318,29 @@ async def test_compute_mtf_confluence_partial_failure_fail_open() -> None:
     )
     result = await compute_mtf_confluence("BTCUSDT", Direction.LONG)
     assert result is not None  # partial result, not None
-    assert result.directions["5m"] == 0  # failed TF → 0 vote
+    assert "5m" not in result.directions
+    assert "5m" not in result.adx_by_tf
+    assert set(result.directions) == set(TIMEFRAMES) - {"5m"}
+    assert set(result.adx_by_tf) == set(TIMEFRAMES) - {"5m"}
     assert result.agreement is not None
     assert result.agreement >= 4  # at least 4 remaining TFs are uptrend
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_a_timeframe_read_with_too_few_bars_is_a_real_zero_vote() -> None:
+    """A new listing has no 50 weekly bars. That was READ; it is not missing."""
+    _KLINE_CACHE.clear()
+    respx.get(url__startswith="https://api.binance.com/api/v3/klines").mock(
+        side_effect=lambda r: Response(200, json=(
+            _make_uptrend_klines()[:10] if "interval=1w" in str(r.url)
+            else _make_uptrend_klines()
+        ))
+    )
+    result = await compute_mtf_confluence("BTCUSDT", Direction.LONG)
+    assert result is not None
+    assert result.directions["1w"] == 0
+    assert result.adx_by_tf["1w"] == 0.0
 
 
 # ---------------------------------------------------------------------------
