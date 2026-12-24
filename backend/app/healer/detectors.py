@@ -79,12 +79,10 @@ C3_CLOSE_TO_WRITE_SLACK_SECONDS: int = 120
 # until an hour after the flip. One lane bar + this slack: 3900s at 1h
 # (unchanged), 1200s at 15m.
 C3_BOOT_GRACE_SLACK_SECONDS: int = 300
-# C3 severity split (Phase 0 completion): if EVERY symbol/tf pair is
-# stale AND the shadow_worker heartbeat is fresh, the producer is alive
-# but producing nothing — a real silent-drop class not covered by the
-# worker heartbeat check. Elevated to critical. Subset stale stays
-# warning (the per-symbol silent-drop is C3's original value).
-C3_UNIVERSE_STALL_RATIO: float = 1.0  # 100% stale = universe stall
+# C3 severity split: when half the pairs or more are stale and shadow_worker
+# is alive, the producer is running but not producing, which is critical. It
+# used to take every pair, so 57 of 58 stale was a warning.
+C3_UNIVERSE_STALL_RATIO: float = 0.5
 C3_SHADOW_WORKER_FRESH_SECONDS: int = 30 * 60  # matches worker_registry
 # C3 universe-stall streak (Phase 0 completion 2026-07-24 follow-up):
 # transient post-restart timing races (boot grace expires seconds after
@@ -166,56 +164,53 @@ async def detect_dispatch_error_rate(
     """
     since = datetime.now(timezone.utc) - timedelta(hours=1)
     findings: list[HealerFinding] = []
-    try:
-        async with session_factory() as session:
-            rows = (await session.execute(
-                sa.text(
-                    "SELECT COALESCE(details->>'exception_type', 'unknown') "
-                    "         AS exception_type, "
-                    "       COUNT(*) AS n "
-                    "  FROM healer_findings "
-                    " WHERE detector_name = :d "
-                    "   AND detected_at >= :since "
-                    " GROUP BY exception_type"
-                ),
-                {"d": DISPATCH_EXCEPTION_DETECTOR, "since": since},
-            )).all()
-            for r in rows:
-                exc_type = str(r.exception_type)
-                count = int(r.n)
-                is_novel = await upsert_known_error_type(session, exc_type)
-                if is_novel:
-                    findings.append(HealerFinding(
-                        detector_name="dispatch_error_rate",
-                        severity="critical",
-                        summary=(
-                            f"NEVER-BEFORE-SEEN dispatch exception: "
-                            f"{exc_type} (n={count} in last 1h)"
-                        ),
-                        details={
-                            "exception_type": exc_type,
-                            "hits_last_hour": count,
-                            "reason": "novel_class",
-                        },
-                    ))
-                elif count > C1_HOURLY_RATE_LIMIT:
-                    findings.append(HealerFinding(
-                        detector_name="dispatch_error_rate",
-                        severity="warning",
-                        summary=(
-                            f"dispatch exception rate: {exc_type} "
-                            f"hit {count} times in last 1h "
-                            f"(threshold {C1_HOURLY_RATE_LIMIT})"
-                        ),
-                        details={
-                            "exception_type": exc_type,
-                            "hits_last_hour": count,
-                            "reason": "rate_exceeded",
-                        },
-                    ))
-            await session.commit()
-    except Exception as e:  # noqa: BLE001
-        log.warning("healer C1: detection failed: %s", e)
+    async with session_factory() as session:
+        rows = (await session.execute(
+            sa.text(
+                "SELECT COALESCE(details->>'exception_type', 'unknown') "
+                "         AS exception_type, "
+                "       COUNT(*) AS n "
+                "  FROM healer_findings "
+                " WHERE detector_name = :d "
+                "   AND detected_at >= :since "
+                " GROUP BY exception_type"
+            ),
+            {"d": DISPATCH_EXCEPTION_DETECTOR, "since": since},
+        )).all()
+        for r in rows:
+            exc_type = str(r.exception_type)
+            count = int(r.n)
+            is_novel = await upsert_known_error_type(session, exc_type)
+            if is_novel:
+                findings.append(HealerFinding(
+                    detector_name="dispatch_error_rate",
+                    severity="critical",
+                    summary=(
+                        f"NEVER-BEFORE-SEEN dispatch exception: "
+                        f"{exc_type} (n={count} in last 1h)"
+                    ),
+                    details={
+                        "exception_type": exc_type,
+                        "hits_last_hour": count,
+                        "reason": "novel_class",
+                    },
+                ))
+            elif count > C1_HOURLY_RATE_LIMIT:
+                findings.append(HealerFinding(
+                    detector_name="dispatch_error_rate",
+                    severity="warning",
+                    summary=(
+                        f"dispatch exception rate: {exc_type} "
+                        f"hit {count} times in last 1h "
+                        f"(threshold {C1_HOURLY_RATE_LIMIT})"
+                    ),
+                    details={
+                        "exception_type": exc_type,
+                        "hits_last_hour": count,
+                        "reason": "rate_exceeded",
+                    },
+                ))
+        await session.commit()
     return findings
 
 
@@ -234,24 +229,20 @@ async def detect_score_distribution_anomaly(
         minutes=C2_UNIVERSE_QUIET_LOOKBACK_MINUTES,
     )
     findings: list[HealerFinding] = []
-    try:
-        async with session_factory() as session:
-            row = (await session.execute(
-                sa.text(
-                    "SELECT COUNT(*) AS total, "
-                    "       SUM(CASE WHEN direction = 'NEUTRAL' THEN 1 "
-                    "                ELSE 0 END) AS neutral, "
-                    "       SUM(CASE WHEN ABS(final_score) < 0.01 THEN 1 "
-                    "                ELSE 0 END) AS near_zero, "
-                    "       MAX(ABS(final_score)) AS max_abs "
-                    "  FROM predictions "
-                    " WHERE ts >= :since"
-                ),
-                {"since": since},
-            )).first()
-    except Exception as e:  # noqa: BLE001
-        log.warning("healer C2: query failed: %s", e)
-        return []
+    async with session_factory() as session:
+        row = (await session.execute(
+            sa.text(
+                "SELECT COUNT(*) AS total, "
+                "       SUM(CASE WHEN direction = 'NEUTRAL' THEN 1 "
+                "                ELSE 0 END) AS neutral, "
+                "       SUM(CASE WHEN ABS(final_score) < 0.01 THEN 1 "
+                "                ELSE 0 END) AS near_zero, "
+                "       MAX(ABS(final_score)) AS max_abs "
+                "  FROM predictions "
+                " WHERE ts >= :since"
+            ),
+            {"since": since},
+        )).first()
     if row is None or row.total is None or int(row.total) == 0:
         return []
     total = int(row.total)
@@ -305,16 +296,12 @@ async def _shadow_worker_is_fresh(
     Used to distinguish "worker alive but producing nothing" (a real
     silent stall not caught by heartbeat checks) from "worker itself
     is down" (which the watchdog would already alarm on)."""
-    try:
-        row = (await session.execute(
-            sa.text(
-                "SELECT beat_at FROM worker_heartbeats "
-                "WHERE worker_name = 'shadow_worker'"
-            ),
-        )).first()
-    except Exception as e:  # noqa: BLE001
-        log.warning("healer C3: shadow_worker heartbeat query failed: %s", e)
-        return False
+    row = (await session.execute(
+        sa.text(
+            "SELECT beat_at FROM worker_heartbeats "
+            "WHERE worker_name = 'shadow_worker'"
+        ),
+    )).first()
     if row is None or row[0] is None:
         return False
     beat_at = row[0]
@@ -426,11 +413,7 @@ async def _load_expected_prediction_pairs(
     """
     from app.shadow.live_fleet_universe import load_live_fleet_universe
 
-    try:
-        entries = await load_live_fleet_universe(session)
-    except Exception as e:  # noqa: BLE001
-        log.warning("healer C3: load_live_fleet_universe failed: %s", e)
-        return set()
+    entries = await load_live_fleet_universe(session)
 
     # Empty fleet -> empty result; the caller's empty-input guard fires.
     # Do NOT return the singleton pairs alone -- the singleton alone is not
@@ -662,9 +645,8 @@ async def detect_per_symbol_prediction_freshness(
                 if _lane_seconds is not None else (set(), set())
             )
     except Exception as e:  # noqa: BLE001
-        log.warning("healer C3: query failed: %s", e)
         _C3_LAST_VIEW["error"] = str(e)[:200]
-        return []
+        raise
 
     stale_syms: list[dict[str, object]] = []
     total_pairs = 0
@@ -875,23 +857,19 @@ async def detect_blocked_rate_anomaly(
     """
     since = datetime.now(timezone.utc) - timedelta(hours=C4_LOOKBACK_HOURS)
     findings: list[HealerFinding] = []
-    try:
-        async with session_factory() as session:
-            row = (await session.execute(
-                sa.text(
-                    "SELECT COUNT(*) AS total, "
-                    "       SUM(CASE WHEN response IN "
-                    "                ('auto_skipped', 'stale_price', "
-                    "                 'approve_lost_race') "
-                    "                THEN 1 ELSE 0 END) AS blocked "
-                    "  FROM telegram_signals "
-                    " WHERE sent_at >= :since"
-                ),
-                {"since": since},
-            )).first()
-    except Exception as e:  # noqa: BLE001
-        log.warning("healer C4: query failed: %s", e)
-        return []
+    async with session_factory() as session:
+        row = (await session.execute(
+            sa.text(
+                "SELECT COUNT(*) AS total, "
+                "       SUM(CASE WHEN response IN "
+                "                ('auto_skipped', 'stale_price', "
+                "                 'approve_lost_race') "
+                "                THEN 1 ELSE 0 END) AS blocked "
+                "  FROM telegram_signals "
+                " WHERE sent_at >= :since"
+            ),
+            {"since": since},
+        )).first()
     if row is None or row.total is None:
         return []
     total = int(row.total)
@@ -981,17 +959,13 @@ async def detect_rl_checkpoint_load_health(
     follow-up, not something to build proactively.
     """
     findings: list[HealerFinding] = []
-    try:
-        async with session_factory() as session:
-            rows = (await session.execute(
-                sa.text(
-                    "SELECT id, model_name, version FROM rl_checkpoints "
-                    "WHERE is_active = TRUE"
-                ),
-            )).all()
-    except Exception as e:  # noqa: BLE001
-        log.warning("healer C6: query failed: %s", e)
-        return []
+    async with session_factory() as session:
+        rows = (await session.execute(
+            sa.text(
+                "SELECT id, model_name, version FROM rl_checkpoints "
+                "WHERE is_active = TRUE"
+            ),
+        )).all()
 
     if not rows:
         # No DB-active checkpoint at all — normal pre-training-bootstrap

@@ -308,6 +308,16 @@ async def _section4() -> dict[str, list[str]]:
     return findings
 
 
+def _sweep_failed(error: Exception) -> HealerFinding:
+    """It runs once a day, so there is no second try to wait for."""
+    return HealerFinding(
+        FINDING_DETECTOR_NAME, "critical",
+        "Today's system-truth sweep failed, so nothing was checked: "
+        f"{type(error).__name__}: {str(error)[:200]}",
+        {},
+    )
+
+
 async def detect_system_truth(
     session_factory: async_sessionmaker[AsyncSession],
 ) -> list[HealerFinding]:
@@ -334,8 +344,7 @@ async def detect_system_truth(
             current.update(await _section3(session))
         current.update(await _section4())
     except Exception as e:  # noqa: BLE001
-        log.warning("system_truth: sweep failed: %s", e)
-        return []
+        return [_sweep_failed(e)]
 
     # ---- load yesterday's baseline (most recent baseline row) ----------
     previous: dict[str, list[str]] = {}
@@ -366,7 +375,7 @@ async def detect_system_truth(
                 # it never hits this path at all.
                 previous_ever_varying = set(parsed.get("ever_varying", []))
     except Exception as e:  # noqa: BLE001
-        log.warning("system_truth: baseline lookup failed: %s", e)
+        return [_sweep_failed(e)]
 
     new_keys = sorted(set(current) - set(previous))
     resolved_keys = sorted(set(previous) - set(current))
@@ -411,7 +420,7 @@ async def detect_system_truth(
                 # mature. Filed for triage, does not page the phone.
                 out.append(HealerFinding(
                     detector_name=FINDING_DETECTOR_NAME,
-                    severity="warning",
+                    severity="info",
                     summary=(
                         f"system-truth: NEW finding {key}: {flags} "
                         "(constant since first observation, no prior "

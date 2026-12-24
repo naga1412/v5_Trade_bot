@@ -21,7 +21,7 @@ scheduler used to heartbeat only on cycle COMPLETION, leaving
 `live_fleet_universe_refresh_task` heartbeat-invisible for the entire
 sweep duration (up to ~50-60 minutes) -- the watchdog could not tell a
 mid-sweep worker from a dead one. `run_one_universe_refresh_cycle` now
-heartbeats `status="ok"`, `details={"sweep": "in_progress"}` at the
+heartbeats `status="in_progress"` at the
 START of each cycle too, in addition to the unchanged completion
 heartbeat. See that function's own docstring and the incident record's
 "Implementation note" section.
@@ -84,7 +84,7 @@ async def run_one_universe_refresh_cycle(
     the outer loop survives a transient Binance/DB outage instead of
     dying silently.
 
-    Task 5e (ratified 2026-08-19): heartbeats status='ok' at the START
+    Task 5e (ratified 2026-08-19): heartbeats (as 'in_progress') at the START
     of the cycle too, not just on completion. Without this, a cold-start
     sweep (or any warm 6-hourly refresh, up to ~50-60 minutes) leaves
     live_fleet_universe_refresh_task with zero heartbeat rows for the
@@ -99,7 +99,7 @@ async def run_one_universe_refresh_cycle(
     """
     await record_heartbeat(
         session_factory, WORKER_NAME,
-        status="ok", details={"sweep": "in_progress"},
+        status="in_progress",
     )
     try:
         entries = await refresh_live_fleet_universe(session_factory, http, rate_client)

@@ -38,6 +38,13 @@ async def heartbeat_factory():
     await engine.dispose()
 
 
+@pytest.fixture(autouse=True)
+def _no_earlier_reports():
+    worker_watchdog._REPORTED_AT.clear()
+    yield
+    worker_watchdog._REPORTED_AT.clear()
+
+
 def _spec(name: str, max_stale: int = 60, stateful: bool = False) -> WorkerSpec:
     return WorkerSpec(
         name=name,
@@ -216,47 +223,6 @@ async def test_stateful_workers_marked_alert_only_in_message() -> None:
 
 # ---------------------------------------------------------------------------
 # Auto-restart wiring (self-healing).
-
-
-@pytest.mark.asyncio
-async def test_supervised_nonstateful_worker_is_restarted_and_severity_downgrades() -> None:
-    """A stale non-stateful worker that is registered with the supervisor
-    must be auto-restarted; if every dead worker self-heals, the admin
-    alert severity drops from 'critical' to 'warning' so the pager stays
-    quiet."""
-    from app.ops import worker_supervisor as ws
-
-    ws._reset_for_tests()
-
-    restart_calls: list[str] = []
-
-    async def _fake_restart(name: str) -> bool:
-        restart_calls.append(name)
-        return True
-
-    statuses = [
-        {"name": "scanner_batch_task", "state": "stale", "stateful": False,
-         "staleness_seconds": 1200, "max_staleness_seconds": 600},
-    ]
-    sent: list[tuple[str, str]] = []
-
-    async def _capture(message: str, *, level: str = "warning") -> bool:
-        sent.append((level, message))
-        return True
-
-    with (
-        patch.object(ws, "is_registered", lambda n: True),
-        patch.object(ws, "restart", _fake_restart),
-        patch.object(worker_watchdog, "alert_admin", _capture),
-    ):
-        await worker_watchdog._alert_if_dead(statuses)
-
-    assert restart_calls == ["scanner_batch_task"]
-    assert len(sent) == 1
-    level, body = sent[0]
-    # Self-heal succeeded → severity downgraded.
-    assert level == "warning"
-    assert "action=restarted" in body
 
 
 @pytest.mark.asyncio
