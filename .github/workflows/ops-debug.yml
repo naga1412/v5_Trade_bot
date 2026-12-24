@@ -647,10 +647,13 @@ jobs:
               ssh -i ~/.ssh/hetzner_key "$USER_DEFAULTED@$HETZNER_HOST" '
                 DATABASE_URL=$(docker exec tr-backend printenv DATABASE_URL)
                 export DATABASE_URL
+                docker ps -a --filter name=tr-audit-check --format "left over: {{.Names}} {{.Status}}"
+                docker rm -f tr-audit-check >/dev/null 2>&1
                 nproc; free -m | sed -n 2p
-                docker run --rm -i --name tr-audit-check \
+                timeout 1200 docker run --rm -i --name tr-audit-check \
                   --memory 600m --memory-swap 600m --cpus 1 \
-                  --network container:tr-backend -e DATABASE_URL \
+                  --network "$(docker inspect -f "{{.HostConfig.NetworkMode}}" tr-postgres)" \
+                  -e DATABASE_URL \
                   --entrypoint sh "$(docker inspect -f "{{.Config.Image}}" tr-backend)" \
                   -c "mkdir /tmp/c && tar xz -C /tmp/c && cd /tmp/c && python -u scripts/verify_audit_replay.py"
                 echo "exit=$?"
