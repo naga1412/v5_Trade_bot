@@ -10,6 +10,7 @@ Validates:
 from __future__ import annotations
 
 import asyncio
+import json
 from datetime import datetime, timezone
 from typing import Any
 
@@ -21,6 +22,7 @@ from sqlalchemy.ext.asyncio import (
     create_async_engine,
 )
 
+import app.ops.verifier_scheduler as vs
 from app.db.audit import HASH_PAYLOAD_COLUMNS
 from app.db.audit_verify import VerifyResult, Violation
 from app.ops.verifier_scheduler import (
@@ -43,6 +45,13 @@ def test_seconds_until_next_utc_hour_basic() -> None:
     assert seconds_until_next_utc_hour(3, now3) == 90 * 60
 
 
+def test_the_run_starts_five_minutes_after_the_bar_close() -> None:
+    at = vs.seconds_until_next_utc_hour
+    assert at(3, datetime(2025, 1, 1, 3, 0, tzinfo=timezone.utc), 5) == 300
+    assert at(3, datetime(2025, 1, 1, 3, 5, tzinfo=timezone.utc), 5) == 24 * 3600
+    assert vs.VERIFIER_MINUTE % 15 == 5
+
+
 async def _factory_with_violations_table() -> async_sessionmaker[AsyncSession]:
     engine = create_async_engine("sqlite+aiosqlite:///:memory:")
     async with engine.begin() as conn:
@@ -53,6 +62,13 @@ async def _factory_with_violations_table() -> async_sessionmaker[AsyncSession]:
             "attempted_at TEXT NOT NULL DEFAULT (datetime('now')), "
             "reason TEXT NOT NULL, "
             "jwt_sub TEXT, request_path TEXT)"
+        ))
+        await conn.execute(sa.text(
+            "CREATE TABLE check_events ("
+            "id INTEGER PRIMARY KEY AUTOINCREMENT, check_name TEXT, "
+            "check_kind TEXT, status TEXT, granularity TEXT, bucket_date TEXT, "
+            "subject TEXT, observed_count INTEGER, detail TEXT, "
+            "first_seen_at TEXT, last_seen_at TEXT)"
         ))
     return async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
 
@@ -92,59 +108,145 @@ async def test_verifier_loop_calls_verify_chain_for_each_chained_table(
     assert set(verify_calls) == set(HASH_PAYLOAD_COLUMNS.keys())
 
 
+TUESDAY = datetime(2025, 1, 7, 3, 0, tzinfo=timezone.utc)
+MONDAY = datetime(2025, 1, 6, 3, 0, tzinfo=timezone.utc)
+
+
+@pytest.fixture
+async def nightly(monkeypatch: pytest.MonkeyPatch):
+    """The nightly check, with the broken tables and Telegram's answer scripted."""
+
+    class Nightly:
+        broken: dict[str, int] = {}    # table -> first broken row
+        unreadable: set[str] = set()
+        telegram_up = True
+        sent: list[tuple[str, str]] = []
+
+        async def runs(self, day: datetime = TUESDAY) -> None:
+            await vs._check_all_chains(factory, now=day)
+
+        async def run_records(self) -> list[tuple[str, dict[str, Any]]]:
+            async with factory() as s:
+                return [(r.status, json.loads(r.detail)) for r in (await s.execute(
+                    sa.text("SELECT status, detail FROM check_events ORDER BY id")
+                )).all()]
+
+        async def lose_the_record_table(self) -> None:
+            async with factory() as s:
+                await s.execute(sa.text("DROP TABLE check_events"))
+                await s.commit()
+
+        async def recorded(self) -> list[str]:
+            async with factory() as s:
+                return [r.reason for r in (await s.execute(
+                    sa.text("SELECT reason FROM auth_violations ORDER BY id")
+                )).all()]
+
+    n, factory = Nightly(), await _factory_with_violations_table()
+    n.broken, n.unreadable, n.sent = {}, set(), []
+
+    async def verify(_session: AsyncSession, table: str) -> VerifyResult:
+        if table in n.unreadable:
+            raise RuntimeError("cannot read it")
+        row = n.broken.get(table)
+        if row is None:
+            return VerifyResult(ok=True, rows_checked=5)
+        return VerifyResult(ok=False, rows_checked=5, violations=[
+            Violation(row_id=row, expected="abc", actual="xyz"),
+        ])
+
+    async def alert(msg: str, *, level: str = "warning") -> bool:
+        if n.telegram_up:
+            n.sent.append((level, msg))
+        return n.telegram_up
+
+    monkeypatch.setattr(vs, "verify_chain", verify)
+    monkeypatch.setattr(vs, "alert_admin", alert)
+    return n
+
+
 @pytest.mark.asyncio
-async def test_verifier_loop_alerts_and_records_violation_on_break(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """When verify_chain returns ok=False, alert_admin is called + row written."""
-    alerts: list[tuple[str, str]] = []
-    inserts: list[dict[str, Any]] = []
+async def test_broken_chains_are_one_page_and_a_record_each(nightly) -> None:
+    nightly.broken = {"predictions": 1, "live_trades": 42}
+    await nightly.runs()
+    [(level, text)] = nightly.sent
+    assert level == "critical"
+    assert "predictions from row 1" in text and "live_trades from row 42" in text
+    assert await nightly.recorded() == [
+        "audit_chain_broken:predictions:1", "audit_chain_broken:live_trades:42",
+    ]
 
-    async def _fake_alert(msg: str, *, severity: str = "warning") -> bool:
-        alerts.append((msg, severity))
-        return True
 
-    async def _fake_verify(
-        session: AsyncSession, table: str,
-    ) -> VerifyResult:
-        return VerifyResult(
-            ok=False,
-            rows_checked=5,
-            violations=[Violation(row_id=42, expected="abc", actual="xyz")],
-        )
+@pytest.mark.asyncio
+async def test_unbroken_chains_are_silent(nightly) -> None:
+    await nightly.runs(MONDAY)
+    assert nightly.sent == []
 
-    async def _fake_record(
-        session: AsyncSession, *, table: str, row_id: int,
-    ) -> None:
-        inserts.append({"table": table, "row_id": row_id})
 
-    monkeypatch.setattr("app.ops.verifier_scheduler.verify_chain", _fake_verify)
-    monkeypatch.setattr("app.ops.verifier_scheduler.alert_admin", _fake_alert)
-    monkeypatch.setattr(
-        "app.ops.verifier_scheduler._record_violation", _fake_record,
-    )
+@pytest.mark.asyncio
+async def test_a_known_break_is_silent_until_monday(nightly) -> None:
+    """Four have been found every night for months."""
+    nightly.broken = {"predictions": 1}
+    await nightly.runs()
+    await nightly.runs()
+    assert len(nightly.sent) == 1
+    await nightly.runs(MONDAY)
+    assert len(nightly.sent) == 2
+    assert len(await nightly.recorded()) == 3
 
-    async def _sleep(s: float) -> None:
-        # Exit once we've alerted on every chained table once.
-        if len(alerts) >= len(HASH_PAYLOAD_COLUMNS):
-            raise asyncio.CancelledError()
 
-    factory = await _factory_with_violations_table()
+@pytest.mark.asyncio
+@pytest.mark.parametrize("now_broken", [
+    {"live_trades": 1, "predictions": 1},  # another table, checked first
+    {"live_trades": 7},
+])
+async def test_a_new_break_is_said_the_same_night(nightly, now_broken) -> None:
+    nightly.broken = {"live_trades": 1}
+    await nightly.runs()
+    nightly.broken = now_broken
+    await nightly.runs()
+    assert len(nightly.sent) == 2
 
-    with pytest.raises(asyncio.CancelledError):
-        await run_audit_verifier_loop(
-            factory,
-            _sleep=_sleep,
-            _now=lambda: datetime(2025, 1, 1, 2, 0, tzinfo=timezone.utc),
-        )
 
-    assert len(alerts) == len(HASH_PAYLOAD_COLUMNS)
-    for msg, severity in alerts:
-        assert severity == "critical"
-        assert "audit chain broken" in msg.lower()
-    assert len(inserts) == len(HASH_PAYLOAD_COLUMNS)
-    assert all(rec["row_id"] == 42 for rec in inserts)
-    assert {rec["table"] for rec in inserts} == set(HASH_PAYLOAD_COLUMNS.keys())
+@pytest.mark.asyncio
+async def test_a_page_that_was_refused_fails_the_run(nightly) -> None:
+    """The watchdog pages on a failed run, so the break isn't lost."""
+    nightly.broken, nightly.telegram_up = {"predictions": 1}, False
+    with pytest.raises(RuntimeError, match="predictions from row 1"):
+        await nightly.runs()
+
+
+@pytest.mark.asyncio
+async def test_a_table_that_cannot_be_checked_fails_the_run(nightly) -> None:
+    """It used to end in a heartbeat saying the night went well."""
+    nightly.broken, nightly.unreadable = {"live_trades": 1}, {"predictions"}
+    with pytest.raises(RuntimeError, match="predictions"):
+        await nightly.runs()
+    assert len(nightly.sent) == 1  # the others were still checked
+
+
+@pytest.mark.asyncio
+async def test_each_run_is_recorded(nightly) -> None:
+    await nightly.runs()
+    nightly.broken = {"live_trades": 9}
+    await nightly.runs()
+    nightly.unreadable = {"predictions"}
+    with pytest.raises(RuntimeError):
+        await nightly.runs()
+    (s1, d1), (s2, _), (s3, d3) = await nightly.run_records()
+    assert (s1, s2, s3) == ("ok", "violation", "error")
+    assert set(d1["tables"]) == set(HASH_PAYLOAD_COLUMNS)
+    assert d1["tables"]["predictions"]["rows"] == 5 and d1["finished_at"]
+    assert d3["not_checked"] == ["predictions"]
+
+
+@pytest.mark.asyncio
+async def test_a_break_is_paged_even_if_the_run_cannot_be_recorded(nightly) -> None:
+    nightly.broken = {"live_trades": 9}
+    await nightly.lose_the_record_table()
+    with pytest.raises(RuntimeError, match="record of this run"):
+        await nightly.runs()
+    assert len(nightly.sent) == 1
 
 
 @pytest.mark.asyncio

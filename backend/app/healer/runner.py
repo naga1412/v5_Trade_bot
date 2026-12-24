@@ -24,6 +24,7 @@ from collections.abc import Awaitable, Callable
 
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from app.healer.audit_run_detector import detect_audit_overdue
 from app.healer.detectors import (
     c3_running_view,
     detect_blocked_rate_anomaly,
@@ -75,6 +76,9 @@ _DETECTORS: tuple[tuple[str, Detector], ...] = (
     # C8: the market regime has changed and stayed changed, so the score bar
     # was chosen for a market that is no longer here.
     ("C8_regime_change", detect_regime_change),
+    # C9: no nightly audit has finished lately. The backend was killed partway
+    # through it on six nights in December and nothing said so.
+    ("C9_audit_overdue", detect_audit_overdue),
 )
 
 

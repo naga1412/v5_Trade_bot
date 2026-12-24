@@ -30,7 +30,7 @@ on:
           - enable-live-telegram-approve # ⚠ ENABLES autonomous trading: lowers size 5-10 USDT, mode=telegram-approve, BINANCE_USE_TESTNET=false, restarts backend
           - disable-live-telegram-approve # SAFETY REVERT: back to mode=manual, sizing 20-50, BINANCE_USE_TESTNET=true, restart
           - test-trade-fully-auto-round-trip # ⚠ REAL MONEY: deterministic fully-auto test through the dispatcher → _place_live_order path. ~$5 margin, ~$0.04 fees, auto-closes
-          - audit-replay-verify # READ-ONLY: re-hashes last 100 rows of each of the 7 chained tables (predictions, shadow_trades, live_trades, paper_trades, brain_decisions, mode_change_log, tax_events); reports match counts per JSONB strategy. Used to verify PR1 audit-whitelist refactor.
+          - audit-replay-verify # READ-ONLY: the nightly audit's own check over every hash-chained table, run with this branch's code in a separate container capped at 600 MB. Prints rows, breaks, seconds and memory growth. Refuses to run between 02:45Z and 03:45Z.
           - audit-history # READ-ONLY: dump auth_violations 'audit_chain_broken' rows + worker_heartbeats for audit_verifier_task. Answers "has the verifier been running, what did it find?"
           - staging-verify # READ-ONLY: deploy health verification. FIX 2026-08-05 — was hardcoded to STAGING regardless of the TARGET input, creating false confidence in prod checks; now genuinely branches on `target` (default `staging`, pass `target=prod` for a real post-main-deploy check). SELECT-only, docker inspect, log grep — no writes, no restarts, no config changes.
           - pr1-rows-spot-check # READ-ONLY: spot-check 10 most-recent predictions for PR1 analytics columns (mtf_agreement, p_win, effective_score, etc.). V5 verification.
@@ -634,18 +634,28 @@ jobs:
                    GROUP BY worker_name ORDER BY worker_name;\""
               ;;
             audit-replay-verify)
-              # READ-ONLY: replay-identity verification across all 7
-              # hash-chained tables. Reads each row's columns, recomputes
-              # row_hash via 3 strategies (JSONB-as-text, asyncpg-redumped,
-              # raw-asyncpg), compares to stored row_hash, reports per-table
-              # match counts. Script is base64-encoded and piped via SSH
-              # stdin to `docker compose exec -T backend python -` so it
-              # runs against prod's DATABASE_URL without modifying prod
-              # filesystem or git state.
-              SCRIPT_B64=$(base64 -w0 backend/scripts/verify_audit_replay.py)
-              ssh -i ~/.ssh/hetzner_key "$USER_DEFAULTED@$HETZNER_HOST" \
-                "cd $DIR_DEFAULTED && echo '$SCRIPT_B64' | base64 -d | \
-                 docker compose exec -T backend python -"
+              # READ-ONLY. The nightly audit's own check over every hash-chained
+              # table, with the code of the branch this is dispatched from, in
+              # its own container capped at 600 MB so that it can only kill
+              # itself. The session refuses writes. Not between 02:45Z and
+              # 03:45Z, when the backend's own run and the nightly jobs are on.
+              NOW=$(date -u +%H%M)
+              if [ "$NOW" -ge 0245 ] && [ "$NOW" -lt 0345 ]; then
+                echo "refusing: $NOW is between 02:45Z and 03:45Z"; exit 1
+              fi
+              tar cz -C backend --exclude='__pycache__' app scripts | \
+              ssh -i ~/.ssh/hetzner_key "$USER_DEFAULTED@$HETZNER_HOST" '
+                DATABASE_URL=$(docker exec tr-backend printenv DATABASE_URL)
+                export DATABASE_URL
+                nproc; free -m | sed -n 2p
+                docker run --rm -i --name tr-audit-check \
+                  --memory 600m --memory-swap 600m --cpus 1 \
+                  --network container:tr-backend -e DATABASE_URL \
+                  --entrypoint sh "$(docker inspect -f "{{.Config.Image}}" tr-backend)" \
+                  -c "mkdir /tmp/c && tar xz -C /tmp/c && cd /tmp/c && python -u scripts/verify_audit_replay.py"
+                echo "exit=$?"
+                docker inspect -f "tr-backend restarts={{.RestartCount}} started={{.State.StartedAt}}" tr-backend
+              '
               ;;
             staging-verify)
               # READ-ONLY: hotfix #171 verification against STAGING only.
