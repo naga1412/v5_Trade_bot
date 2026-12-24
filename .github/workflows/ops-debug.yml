@@ -87,6 +87,7 @@ on:
           - healer-selftest # SENDS one synthetic [SELFTEST]-tagged CRITICAL alert through the full alert_routing chain (Telegram > SMTP > log). Operator confirms physical Telegram receipt on their phone — the acceptance test for healer Phase 0 alerting. Also records one healer_findings row so healer-status shows when it last ran.
           - healer-c1-selftest # TIER 2b defect-sweep fix (2026-08-06). C1 (dispatch-error monitor) had ZERO rows ever in healer_known_error_types — its alarm path had never been proven to fire. Injects a synthetic, uniquely-named dispatch exception via the real record_dispatch_error, runs the real C1 detector against it, and confirms it classifies as NEVER-BEFORE-SEEN + fires a critical alert through the real alert_routing chain (operator confirms physical Telegram receipt, same acceptance test as healer-selftest). Permanent on-demand canary — a fresh exception type every run, so it proves itself again on every future run, not just once.
           - brain-status # READ-ONLY (2026-12-13, operator N1). The brain's state from the RUNNING backend: its start, what it logged about the RL checkpoint, the weights on disk, and the nightly cron's outcome and message, night by night since July. Starts, stops, loads and trains nothing.
+          - backend-crash-cause # READ-ONLY. Why tr-backend exited by itself: docker's exit state and restart count, the host kernel's out-of-memory records since 2026-12-13, memory and swap, and around each self-restart the last and first log times plus the audit verifier's own lines. Prints times, logger names and verifier lines only, never other raw log lines. Writes nothing.
           - brain-nan-diagnose # READ-ONLY. Why nightly brain training goes non-finite: per cron run since 11-20 the warm start, transitions loaded and where training stopped; then, inside the backend container at nice 19 on one thread, logit size and the PPO-ratio overflow check for every checkpoint since 2026-10-20. Forward passes and in-memory copies only; loads .pt files read-only, never activates, saves nothing, writes nothing to the DB.
           - healer-c7-selftest # SENDS 7 real Telegram messages marked DRILL, to the chat the trade cards go to. Proves the multi-timeframe alarm (healer C7) reaches the operator: loses a real client's connections, loses real MTF reads, and reads the real December outage, then checks Telegram's receipt for each page and that a worse state pages again. Own process, so the live lane's client is not touched; no DB write. Runs THIS REF's code, so it works before the code is deployed. PROD ONLY, ignores TARGET.
           - alert-delivery-audit # READ-ONLY (2026-12-13, operator L5). The question is not which severity tiers deliver but which alert PRODUCERS deliver, measured. Per saved backend log (one per container process, scripts/dump_container_log.sh) and the running container: every alert_admin call by level and message (digits as #), and for each critical one whether alert_routing then logged Telegram's message_id or a Telegram failure; every alert that fell to SMTP, which ends there when SMTP is unset. Host scripts: how many sends watchdog.sh / backup.sh / the brain cron attempted and what their logs can say about delivery. Prints counts and redacted message keys only, never raw lines (an httpx error line can hold the bot token). ~30s.
@@ -1884,6 +1885,28 @@ jobs:
           fi
           rm -f "$R" "$N"
           BRAIN
+              ;;
+            backend-crash-cause)
+              # READ-ONLY (2026-12-24). The backend restarted itself on six nights
+              # near 03:00Z. Kernel records say whether the host ran out of memory.
+              ssh -i ~/.ssh/hetzner_key "$USER_DEFAULTED@$HETZNER_HOST" bash -s <<'CRASH'
+          set -u
+          C=tr-backend
+          echo "== docker state"
+          docker inspect -f 'restarts={{.RestartCount}} started={{.State.StartedAt}} finished={{.State.FinishedAt}} exit={{.State.ExitCode}} oomkilled={{.State.OOMKilled}} memlimit={{.HostConfig.Memory}}' $C
+          echo "== host memory"; free -m; swapon --show
+          echo "== kernel out-of-memory records since 12-13"
+          journalctl -k --since "2026-12-13" --no-pager -o short-iso 2>/dev/null | grep -iE "out of memory|oom-kill|killed process" | cut -c1-330 | tail -40
+          echo "== backend rss now"; docker stats --no-stream --format '{{.Name}} {{.MemUsage}} {{.MemPerc}}'
+          for d in 14 15 16 17 18 19 20 21 22 23 24; do
+            echo "== 12-$d 02:58-03:20Z"
+            docker logs -t --since "2026-12-${d}T02:58:00Z" --until "2026-12-${d}T03:20:00Z" $C 2>&1 | awk '
+              { t=substr($1,1,19); s=mktime(gensub(/[-T:]/," ","g",t)); if (p && s-p>=8) printf "  silent %ds: %s -> %s\n", s-p, pt, t; p=s; pt=t; n++ }
+              /Started server process|Application startup complete|Shutting down/ { print "  " t " " substr($0,32,60) }
+              /verifier_scheduler/ { print "  " substr($0,32,170) }
+              END { print "  lines", n+0 }'
+          done
+          CRASH
               ;;
             brain-nan-diagnose)
               # READ-ONLY (2026-12-13, operator O4). Why nightly training goes
