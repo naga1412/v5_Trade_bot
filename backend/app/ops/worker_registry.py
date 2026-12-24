@@ -148,10 +148,10 @@ WORKER_REGISTRY: tuple[WorkerSpec, ...] = (
         max_staleness_seconds=15 * 60,  # 5min cadence + 10min slack
         stateful=False,
     ),
-    # 6. Nightly 03:00 UTC audit hash-chain verifier.
+    # 6. Nightly 03:05 UTC audit hash-chain verifier.
     WorkerSpec(
         name="audit_verifier_task",
-        description="Nightly 03:00 UTC hash-chain verifier",
+        description="Nightly 03:05 UTC hash-chain verifier",
         liveness_query=HEARTBEAT,
         max_staleness_seconds=26 * 60 * 60,
         stateful=False,
