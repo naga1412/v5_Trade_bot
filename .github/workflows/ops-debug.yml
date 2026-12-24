@@ -86,8 +86,12 @@ on:
           - healer-status # READ-ONLY: current + last-24h healer findings summary (Phase 0). Groups by detector_name, severity + shows the 10 most-recent rows for triage.
           - healer-selftest # SENDS one synthetic [SELFTEST]-tagged CRITICAL alert through the full alert_routing chain (Telegram > SMTP > log). Operator confirms physical Telegram receipt on their phone — the acceptance test for healer Phase 0 alerting. Also records one healer_findings row so healer-status shows when it last ran.
           - healer-c1-selftest # TIER 2b defect-sweep fix (2026-08-06). C1 (dispatch-error monitor) had ZERO rows ever in healer_known_error_types — its alarm path had never been proven to fire. Injects a synthetic, uniquely-named dispatch exception via the real record_dispatch_error, runs the real C1 detector against it, and confirms it classifies as NEVER-BEFORE-SEEN + fires a critical alert through the real alert_routing chain (operator confirms physical Telegram receipt, same acceptance test as healer-selftest). Permanent on-demand canary — a fresh exception type every run, so it proves itself again on every future run, not just once.
+          - brain-status # READ-ONLY (2026-12-13, operator N1). The brain's state from the RUNNING backend: its start, what it logged about the RL checkpoint, the weights on disk, and the nightly cron's outcome and message, night by night since July. Starts, stops, loads and trains nothing.
+          - brain-nan-diagnose # READ-ONLY. Why nightly brain training goes non-finite: per cron run since 11-20 the warm start, transitions loaded and where training stopped; then, inside the backend container at nice 19 on one thread, logit size and the PPO-ratio overflow check for every checkpoint since 2026-10-20. Forward passes and in-memory copies only; loads .pt files read-only, never activates, saves nothing, writes nothing to the DB.
           - healer-c7-selftest # SENDS 7 real Telegram messages marked DRILL, to the chat the trade cards go to. Proves the multi-timeframe alarm (healer C7) reaches the operator: loses a real client's connections, loses real MTF reads, and reads the real December outage, then checks Telegram's receipt for each page and that a worse state pages again. Own process, so the live lane's client is not touched; no DB write. Runs THIS REF's code, so it works before the code is deployed. PROD ONLY, ignores TARGET.
           - healer-c8-selftest # SENDS 6 real Telegram messages marked DRILL, to the chat the trade cards go to. Proves the market regime alert (healer C8) reaches the operator: replays Bitcoin's real July and November regime changes through the real classifier, detector and healer tick, with only the clock moved, and checks Telegram's receipt for each page. Own process; no DB write. Runs THIS REF's code. PROD ONLY, ignores TARGET.
+          - alert-delivery-audit # READ-ONLY (2026-12-13, operator L5). The question is not which severity tiers deliver but which alert PRODUCERS deliver, measured. Per saved backend log (one per container process, scripts/dump_container_log.sh) and the running container: every alert_admin call by level and message (digits as #), and for each critical one whether alert_routing then logged Telegram's message_id or a Telegram failure; every alert that fell to SMTP, which ends there when SMTP is unset. Host scripts: how many sends watchdog.sh / backup.sh / the brain cron attempted and what their logs can say about delivery. Prints counts and redacted message keys only, never raw lines (an httpx error line can hold the bot token). ~30s.
+          - telegram-manifest # READ-ONLY (2026-12-13, operator M2). One line per Telegram-bound send since 12-11 00:00Z with its time: backend critical alerts and receipts, card-send failures, brain cron, backup.sh, watchdog.sh, and whether they all use one chat. A receipt is the API accepting a message, not the phone showing it.
           - healer-c7-live-drill # SENDS 1 real Telegram message marked DRILL. Makes the RUNNING backend raise its own multi-timeframe alarm (healer C7) with the reading it has, and fails unless the log of that process shows the alarm and Telegram's receipt for it. healer-c7-selftest runs in its own process, so it cannot show this. Takes up to 6 minutes. PROD ONLY, ignores TARGET.
           - regime-live-check # READ-ONLY: BUG 1 diagnostic — reports the live process's regime cache state, attempts a FRESH BTCUSDT daily-kline fetch + classification (isolates fetch-failure vs cache-never-persists vs genuine neutral), and prints REGIME_GATE_ENABLED/ADX_GATE_ENABLED's deployed values.
           - prod-env-reload # WRITE (process only, no DB write), PROD ONLY: `docker compose up -d backend`, which RE-READS .env. Exists because `prod-restart-only` uses `docker compose restart`, and restart PRESERVES the container's existing environment -- an .env edit followed by a restart leaves a healthy container reporting the OLD values, with no error, no unhealthy status and nothing in the logs. That happened 2026-10-23 with DISABLE_SHORT_SIGNALS and MIN_ENTRY_SCORE_SHORT: the file was correct, the restart succeeded, and both values stayed stale until `up -d` was run -- and the correct verb was already in this file, in shadow-allow-shorts-enable, which uses `up -d` for precisely this reason. Use THIS probe for any CONFIGURATION change and `prod-restart-only` only to bounce the process without re-reading config. Prints RestartCount + StartedAt before/after. *** THEN RUN `settings-check` AND READ THE VALUES BACK: an env flip is NOT APPLIED until the running object has been read back. Reading the .env file establishes only what the file says. ***
@@ -1613,6 +1617,147 @@ jobs:
               ssh -i ~/.ssh/hetzner_key "$USER_DEFAULTED@$HETZNER_HOST" \
                 "cd $DIR_DEFAULTED && docker compose exec -T backend python /app/scripts/healer_c1_selftest.py"
               ;;
+            alert-delivery-audit)
+              # READ-ONLY. Counts and redacted keys only: no raw log line
+              # leaves the host, because an httpx error line can carry the
+              # bot token inside the URL.
+              ssh -i ~/.ssh/hetzner_key "$USER_DEFAULTED@$HETZNER_HOST" bash -s <<'AUDIT'
+          set -u
+          D=/var/backups/trading-radar/container-logs
+          A=$(mktemp); T=$(mktemp)
+          cat > "$A" <<'AWK'
+          function key(s) {
+            sub(/^[ \t]+/, "", s)
+            gsub(/bot[0-9]+:[A-Za-z0-9_-]+/, "bot<redacted>", s)
+            gsub(/[A-Za-z0-9_-][A-Za-z0-9_-][A-Za-z0-9_-][A-Za-z0-9_-][A-Za-z0-9_-][A-Za-z0-9_-][A-Za-z0-9_-][A-Za-z0-9_-][A-Za-z0-9_-][A-Za-z0-9_-][A-Za-z0-9_-][A-Za-z0-9_-][A-Za-z0-9_-][A-Za-z0-9_-][A-Za-z0-9_-][A-Za-z0-9_-][A-Za-z0-9_-][A-Za-z0-9_-][A-Za-z0-9_-][A-Za-z0-9_-][A-Za-z0-9_-][A-Za-z0-9_-][A-Za-z0-9_-][A-Za-z0-9_-][A-Za-z0-9_-][A-Za-z0-9_-][A-Za-z0-9_-][A-Za-z0-9_-][A-Za-z0-9_-][A-Za-z0-9_-]+/, "<long>", s)
+            gsub(/[0-9]+/, "#", s)
+            return substr(s, 1, 90)
+          }
+          NR == 1 { first = $1 }
+          { last = $1 }
+          /alert_admin \[[a-z]+\]: / {
+            m = $0; sub(/.*alert_admin \[/, "", m); lvl = m; sub(/\].*/, "", lvl); sub(/^[a-z]+\]: /, "", m)
+            k = lvl " | " key(m); calls[k]++; n_calls++
+            pend = (lvl == "critical") ? k : ""
+            next
+          }
+          /alert_routing: telegram delivered message_id=/ { if (pend != "") deliv[pend]++; else orphan++; pend = ""; next }
+          /alert_routing: telegram (HTTP error|returned)/ { if (pend != "") tgfail[pend]++; else orphanfail++; next }
+          /alert_admin: SMTP not configured: \[/ {
+            m = $0; sub(/.*SMTP not configured: \[/, "", m); lvl = m; sub(/\].*/, "", lvl); sub(/^[a-z]+\] /, "", m)
+            smtp[lvl " | " key(m)]++; n_smtp++; next
+          }
+          /alert_admin: alert dispatch failed/ { smtpfail++; next }
+          /healer: alert_admin raised/ { hraised++; next }
+          END {
+            printf "  span %s .. %s, %d lines\n", first, last, NR
+            printf "  alert_admin calls: %d.  calls | Telegram message_id logged | Telegram failed | level | message\n", n_calls
+            cmd = "sort -rn"
+            for (k in calls) printf "    %6d | %4d | %4d | %s\n", calls[k], deliv[k] + 0, tgfail[k] + 0, k | cmd
+            close(cmd)
+            printf "  ended at 'SMTP not configured' (the alert's last stop): %d\n", n_smtp
+            for (k in smtp) printf "    %6d | %s\n", smtp[k], k | cmd
+            close(cmd)
+            printf "  Telegram message_id with no critical call before it: %d; Telegram failure with none: %d; SMTP send failures: %d; healer 'alert_admin raised': %d\n", orphan + 0, orphanfail + 0, smtpfail + 0, hraised + 0
+          }
+          AWK
+          echo "[saved backend logs] $D"
+          ls -l --time-style=long-iso "$D" 2>/dev/null | awk 'NR > 1 { print "  " $5, $6, $7, $8 }'
+          docker logs --timestamps tr-backend > "$T" 2>&1
+          for f in "$D"/*.log.gz "$T"; do
+            [ -f "$f" ] || continue
+            if [ "$f" = "$T" ]; then echo "=== the running tr-backend, since its start"; else echo "=== $(basename "$f")"; fi
+            zcat -f "$f" | awk -f "$A"
+          done
+          rm -f "$A" "$T"
+          W=/var/log/trading-radar-watchdog.log
+          echo "=== host watchdog.sh ($W, current file only)"
+          echo "  span $(head -1 "$W" | cut -c2-21) .. $(tail -1 "$W" | cut -c2-21), $(wc -l < "$W") lines"
+          # tee -a plus cron's >> write every line twice, so count DISTINCT lines.
+          u() { grep -a "$1" "$2" | sort -u | wc -l; }
+          echo "  sends (distinct lines logged beside one): NEW $(u 'NEW:' "$W"), PERSIST-ESCALATE $(u 'PERSIST-ESCALATE:' "$W"), RESOLVED $(u 'RESOLVED:' "$W"); last 30 days: $(grep -aE 'NEW:|PERSIST-ESCALATE:|RESOLVED:' "$W" | sort -u | awk -v c="$(date -u -d '30 days ago' +%Y-%m-%d)" 'substr($0,2,10) >= c' | wc -l)"
+          echo "  'telegram unset; skipping notify': $(grep -ac 'telegram unset; skipping notify' "$W")"
+          echo "  delivery: NOT RECORDED. notify_telegram sends curl's output to /dev/null, so this log cannot show a send succeeded or failed."
+          B=/var/log/trading-radar-brain-cron.log
+          echo "=== host brain cron ($B)"
+          echo "  runs $(u 'starting nightly retrain' "$B") (distinct); 'notify FAILED' $(u 'notify FAILED' "$B"); 'secrets unset; skipping notify' $(u 'secrets unset; skipping notify' "$B")"
+          echo "  'secrets unset; skipping notify' by month (distinct lines):"; grep -a 'secrets unset; skipping notify' "$B" | sort -u | cut -c2-8 | uniq -c | sed 's/^/    /'
+          echo "  newest 'secrets unset': $(grep -a 'secrets unset; skipping notify' "$B" | tail -1 | cut -c2-21); newest run: $(grep -a 'starting nightly retrain' "$B" | tail -1 | cut -c2-21)"
+          echo "  delivery: a non-200 writes 'notify FAILED'; a 200 writes nothing, so success is inferred from absence."
+          K=/var/log/trading-radar-backup.log
+          echo "=== host backup.sh ($K)"
+          echo "  runs $(u 'starting daily backup' "$K") (distinct); 'skipping notify' $(u 'skipping notify' "$K")"
+          echo "  delivery: NOT RECORDED (curl output to /dev/null)."
+          AUDIT
+              ;;
+            telegram-manifest)
+              # READ-ONLY (2026-12-13, operator M2). One line per Telegram-bound
+              # send since 2026-12-11 00:00Z, with its time, so the operator can
+              # check the phone against a list. A RECEIPT is Telegram's API
+              # accepting the message, not the phone showing it. Message text is
+              # cut at 160 characters and redacted as in alert-delivery-audit;
+              # failure text is never printed (an httpx error can carry the
+              # token inside the URL). Chat ids and tokens are compared, never
+              # printed.
+              ssh -i ~/.ssh/hetzner_key "$USER_DEFAULTED@$HETZNER_HOST" bash -s <<'MANIFEST'
+          set -u
+          D=/var/backups/trading-radar/container-logs
+          A=$(mktemp); R=$(mktemp); T=$(mktemp)
+          cat > "$R" <<'AWK'
+          function red(s) {
+            gsub(/bot[0-9]+:[A-Za-z0-9_-]+/, "bot<redacted>", s)
+            gsub(/[A-Za-z0-9_-][A-Za-z0-9_-][A-Za-z0-9_-][A-Za-z0-9_-][A-Za-z0-9_-][A-Za-z0-9_-][A-Za-z0-9_-][A-Za-z0-9_-][A-Za-z0-9_-][A-Za-z0-9_-][A-Za-z0-9_-][A-Za-z0-9_-][A-Za-z0-9_-][A-Za-z0-9_-][A-Za-z0-9_-][A-Za-z0-9_-][A-Za-z0-9_-][A-Za-z0-9_-][A-Za-z0-9_-][A-Za-z0-9_-][A-Za-z0-9_-][A-Za-z0-9_-][A-Za-z0-9_-][A-Za-z0-9_-][A-Za-z0-9_-][A-Za-z0-9_-][A-Za-z0-9_-][A-Za-z0-9_-][A-Za-z0-9_-][A-Za-z0-9_-]+/, "<long>", s)
+            return substr(s, 1, 160)
+          }
+          AWK
+          cp "$R" "$A"
+          cat >> "$A" <<'AWK'
+          NR == 1 { first = substr($1, 1, 19) }
+          { last = substr($1, 1, 19) }
+          $1 < "2026-12-11T00:00:00" { next }
+          /alert_admin \[critical\]: / { m = $0; sub(/.*alert_admin \[critical\]: /, "", m); printf "  %s  CRITICAL ALERT    %s\n", substr($1, 1, 19), red(m); next }
+          /alert_routing: telegram delivered message_id=/ { m = $0; sub(/.*message_id=/, "", m); sub(/[^0-9].*/, "", m); printf "  %s  RECEIPT message_id=%s\n", substr($1, 1, 19), m; next }
+          /alert_routing: telegram HTTP error/ { printf "  %s  TELEGRAM FAILED (HTTP error, text withheld)\n", substr($1, 1, 19); next }
+          /alert_routing: telegram returned/ { m = $0; sub(/.*telegram returned /, "", m); sub(/[^0-9].*/, "", m); printf "  %s  TELEGRAM FAILED (status %s)\n", substr($1, 1, 19), m; next }
+          /trade signal sendMessage non-200/ { printf "  %s  CARD SEND FAILED (non-200)\n", substr($1, 1, 19); next }
+          /_send_telegram_signal: .*outbound POST/ { printf "  %s  CARD SEND FAILED\n", substr($1, 1, 19); next }
+          /_send_telegram_signal: .*unset/ { printf "  %s  CARD NOT SENT (Telegram env unset)\n", substr($1, 1, 19); next }
+          END { printf "  (log spans %s .. %s)\n", first, last }
+          AWK
+          cat >> "$R" <<'AWK'
+          { print red($0) }
+          AWK
+          echo "=== same chat? (compared on the host, values never printed)"
+          same() { if [ -z "$1" ] || [ -z "$2" ]; then echo "unset on one side"; elif [ "$1" = "$2" ]; then echo same; else echo DIFFERENT; fi; }
+          bc=$(docker exec tr-backend printenv TELEGRAM_CHAT_ID 2>/dev/null); bt=$(docker exec tr-backend printenv TELEGRAM_BOT_TOKEN 2>/dev/null)
+          ec=$(set -a; . /opt/trading-radar/.env >/dev/null 2>&1; printf '%s' "${TELEGRAM_CHAT_ID:-}"); et=$(set -a; . /opt/trading-radar/.env >/dev/null 2>&1; printf '%s' "${TELEGRAM_BOT_TOKEN:-}")
+          echo "  backend chat id vs the .env the host scripts source: $(same "$bc" "$ec"); bot token: $(same "$bt" "$et")"
+          echo "  (alerts and signal cards both use the backend's TELEGRAM_CHAT_ID; watchdog.sh, backup.sh and the brain cron source .env)"
+          unset bc bt ec et
+          echo "=== backend: every critical alert, Telegram receipt and card-send failure since 2026-12-11 00:00Z"
+          echo "  saved logs:"; ls -l --time-style=long-iso "$D" 2>/dev/null | awk 'NR > 1 { print "    " $8 }'
+          echo "  NOT SAVED: the container that ran before 2026-12-11 06:57Z (its log went with it at the flip)."
+          docker logs --timestamps tr-backend > "$T" 2>&1
+          for f in "$D"/*.log.gz "$T"; do
+            [ -f "$f" ] || continue
+            if [ "$f" = "$T" ]; then echo "--- the running tr-backend"; else echo "--- $(basename "$f")"; fi
+            zcat -f "$f" | awk -f "$A"
+          done
+          rm -f "$A" "$T"
+          B=/var/log/trading-radar-brain-cron.log
+          echo "=== brain cron since 2026-12-04 (distinct; the log tail it copies on failure is left out). Each run that reaches a notify sends one message."
+          grep -a '^\[2026-12-' "$B" | awk '$0 >= "[2026-12-04"' | sort -u | awk -f "$R" | cut -c1-200
+          K=/var/log/trading-radar-backup.log
+          echo "=== backup.sh since 2026-12-11 (a run that finishes sends one message; curl's output is discarded)"
+          grep -aE '^\[2026-12-(1[1-9]|2)' "$K" | sort -u | awk -f "$R" | cut -c1-200
+          W=/var/log/trading-radar-watchdog.log
+          echo "=== watchdog.sh since 2026-12-11: the lines it logs beside a notify_telegram call"
+          grep -aE '^\[2026-12-(1[1-9]|2)' "$W" | grep -aE 'NEW:|PERSIST-ESCALATE:|RESOLVED:|heartbeat sent|skipping notify' | sort -u | awk -f "$R" | cut -c1-200
+          echo "=== schedules that run a sender (root crontab and /etc/cron.d; lines naming a secret dropped)"
+          { crontab -l 2>/dev/null; cat /etc/cron.d/* 2>/dev/null; } | grep -aE 'watchdog|backup|brain|healer|selftest|trading-radar' | grep -avE 'TOKEN|SECRET|PASS|KEY' | cut -c1-200
+          rm -f "$R"
+          MANIFEST
+              ;;
             healer-c7-live-drill)
               ssh -i ~/.ssh/hetzner_key "$USER_DEFAULTED@$HETZNER_HOST" bash -s <<'DRILL'
               docker inspect tr-backend --format 'container created {{.Created}}, started {{.State.StartedAt}}'
@@ -1629,6 +1774,342 @@ jobs:
               alarm | grep -A3 'mtf_health: DRILL' | grep -q 'message_id=[0-9]' || { echo 'FAIL: no Telegram receipt'; exit 1; }
               echo 'PASS: the running backend raised it and Telegram took it'
           DRILL
+              ;;
+            brain-status)
+              # READ-ONLY (2026-12-13, operator N1). The brain's state taken from
+              # the RUNNING backend and the host, not from config or docs: when
+              # the process started, what it logged about the RL checkpoint, the
+              # weights on disk, and what the nightly cron did and told the
+              # operator, night by night. Starts, stops, loads and trains nothing.
+              ssh -i ~/.ssh/hetzner_key "$USER_DEFAULTED@$HETZNER_HOST" bash -s <<'BRAIN'
+          set -u
+          R=$(mktemp); N=$(mktemp)
+          cat > "$R" <<'AWK'
+          {
+            s = $0
+            gsub(/bot[0-9]+:[A-Za-z0-9_-]+/, "bot<redacted>", s)
+            gsub(/[A-Za-z0-9_-][A-Za-z0-9_-][A-Za-z0-9_-][A-Za-z0-9_-][A-Za-z0-9_-][A-Za-z0-9_-][A-Za-z0-9_-][A-Za-z0-9_-][A-Za-z0-9_-][A-Za-z0-9_-][A-Za-z0-9_-][A-Za-z0-9_-][A-Za-z0-9_-][A-Za-z0-9_-][A-Za-z0-9_-][A-Za-z0-9_-][A-Za-z0-9_-][A-Za-z0-9_-][A-Za-z0-9_-][A-Za-z0-9_-][A-Za-z0-9_-][A-Za-z0-9_-][A-Za-z0-9_-][A-Za-z0-9_-][A-Za-z0-9_-][A-Za-z0-9_-][A-Za-z0-9_-][A-Za-z0-9_-][A-Za-z0-9_-][A-Za-z0-9_-]+/, "<long>", s)
+            print substr(s, 1, 220)
+          }
+          AWK
+          cat > "$N" <<'AWK'
+          # One line per RUN of the cron script, keyed on the run's own start line, so a
+          # day with two runs (a 03:30Z failure, then a manual re-run) prints two lines.
+          # The outcome is register_brain.py's own word; the message is the one the
+          # branch that ran sends. Telegram's HTTP 200 is the API accepting the message,
+          # not delivery to a phone.
+          function flush(   o, m, dl) {
+            if (k == "") return
+            if (fail) o = "training FAILED"
+            else if (noeval) o = "eval file missing"
+            else if (regfail) o = "register returned no id"
+            else if (act) o = "id=" id " registered+activated"
+            else if (held) o = "id=" id " gate_held"
+            else if (undec) o = "id=" id " gate_undecidable"
+            else if (id != "") o = "id=" id " registered is_active=" ia
+            else o = "no outcome line"
+            if (rs) o = o ", backend RESTARTED"
+            if (rsf) o = o ", restart FAILED"
+            if (fail) m = "training failed"
+            else if (noeval) m = "eval JSON missing"
+            else if (regfail) m = "registration failed"
+            else if (held) m = "gate_held"
+            else if (undec) m = "gate_undecidable"
+            else if (rs) m = "activated + backend restarted. Brain is live."
+            else if (rsf) m = "activated but restart FAILED"
+            else if (na) m = "registered, NOT activated"
+            else m = "(no message line)"
+            if (unset) dl = "not sent: secrets unset"
+            else if (nf) dl = "Telegram REJECTED"
+            else if (k < "2026-08-05") dl = "curl result unlogged before 08-05"
+            else dl = "Telegram API 200"
+            printf "  %s  %-52s | %s [%s]\n", k, o, m, dl
+            runs++
+            if (rs && !unset && !nf) {
+              live++; if (!act) unact++
+              mo[substr(k, 1, 7)]++; if (first == "") first = k; last = k
+            }
+          }
+          index($0, "starting nightly retrain") {
+            t = substr($0, 2, 20)
+            if (t == k) next
+            flush()
+            if (t < "2026-07-01") { k = ""; next }
+            k = t; id = ""; ia = "?"
+            fail = noeval = regfail = act = held = undec = rs = rsf = na = unset = nf = 0
+            next
+          }
+          k == "" { next }
+          index($0, "training FAILED") { fail = 1 }
+          index($0, "eval file not found") { noeval = 1 }
+          index($0, "did not return a checkpoint id") { regfail = 1 }
+          index($0, "registered+activated") { act = 1 }
+          index($0, "gate_held:") { held = 1 }
+          index($0, "gate_undecidable:") { undec = 1 }
+          index($0, "backend restarted") { rs = 1 }
+          index($0, "backend restart failed") { rsf = 1 }
+          index($0, "registered, NOT activated") { na = 1 }
+          index($0, "secrets unset") { unset = 1 }
+          index($0, "notify FAILED") { nf = 1 }
+          index($0, "registered as rl_checkpoints.id=") { id = $0; sub(/.*rl_checkpoints\.id=/, "", id); sub(/[^0-9].*/, "", id) }
+          index($0, "registered RL id=") && index($0, "is_active=") { ia = $0; sub(/.*is_active=/, "", ia); sub(/[^A-Za-z].*/, "", ia) }
+          END {
+            flush()
+            printf "  runs since 2026-07-01: %d\n", runs
+            printf "  'Brain is live' sent (backend restarted, secrets set, no notify FAILED): %d, first %s, last %s\n", live, first, last
+            printf "    of which register_brain had NOT activated anything: %d\n", unact
+            for (x in mo) printf "    %s: %d\n", x, mo[x] | "sort"
+            close("sort")
+          }
+          AWK
+          echo "=== the running backend"
+          docker inspect tr-backend --format '  created {{.Created}}  started {{.State.StartedAt}}  restarts {{.RestartCount}}'
+          echo "=== what it logged about the RL brain since it started (app.rl, brain_glue, the RL checkpoint load)"
+          P='app\.rl\.|brain_glue|RL checkpoint|equal-weight|load_rl_active_checkpoint'
+          docker logs --timestamps tr-backend 2>&1 | grep -aE "$P" | awk -f "$R" | head -40
+          echo "  matching lines: $(docker logs tr-backend 2>&1 | grep -acE "$P")"
+          C=/opt/trading-radar/backend/data/rl-cache
+          echo "=== weights on disk ($C on the host, /app/data/rl-cache in the container), newest 6"
+          ls -lt --time-style=+%Y-%m-%dT%H:%MZ "$C" 2>/dev/null | awk 'NR > 1 { print "  " $5, $6, $7 }' | head -6
+          echo "  files $(ls "$C" 2>/dev/null | wc -l), .pt $(ls "$C"/*.pt 2>/dev/null | wc -l), size $(du -sh "$C" 2>/dev/null | cut -f1)"
+          B=/var/log/trading-radar-brain-cron.log
+          echo "=== nightly brain cron since 2026-07-01, one line per run (the log is double-written; repeated start lines are one run)"
+          awk -f "$N" "$B"
+          echo "=== the newest failed run: what training printed (redacted, last 15 distinct lines)"
+          s=$(grep -an 'starting nightly retrain' "$B" | tail -1 | cut -d: -f1)
+          f=$(grep -an 'training FAILED' "$B" | tail -1 | cut -d: -f1)
+          if [ -n "$s" ] && [ -n "$f" ] && [ "$f" -gt "$s" ]; then
+            sed -n "${s},${f}p" "$B" | grep -av '^\[' | grep -av '^    \[' | awk '!seen[$0]++' | tail -15 | awk -f "$R"
+          else
+            echo "  the newest run did not fail"
+          fi
+          rm -f "$R" "$N"
+          BRAIN
+              ;;
+            brain-nan-diagnose)
+              # READ-ONLY (2026-12-13, operator O4). Why nightly training goes
+              # non-finite, measured before the offline test trains anything.
+              # Part 1 reads the cron log. Part 2 runs in the backend container
+              # at nice 19 on one thread: it rebuilds the replay buffer the way
+              # train_brain does and, for every checkpoint since 2026-10-20,
+              # measures logit size and how far dropout moves the taken action's
+              # log-prob from eval mode; from 2026-11-20 on it also runs the REAL
+              # train_ppo for one epoch on in-memory deep copies, dropout on and
+              # off, 5 seeds each, result discarded. Loads .pt files read-only,
+              # never calls the activation path, saves no file, writes nothing to
+              # the DB.
+              ssh -i ~/.ssh/hetzner_key "$USER_DEFAULTED@$HETZNER_HOST" bash -s <<'NANDIAG'
+          set -u
+          A=$(mktemp)
+          cat > "$A" <<'AWK'
+          # One line per cron run since 2026-11-20: the warm start it used, how many
+          # transitions it loaded, and where training stopped if it failed.
+          function flush() {
+            if (k == "") return
+            if (fail) o = "FAILED: " (loc != "" ? loc : (exc != "" ? exc : "(no error line)"))
+            else if (ok) o = "trained"
+            else o = "no outcome line"
+            printf "  %s  warm %-22s n=%-6s %s\n", k, (ws == "" ? "(none)" : ws), (nt == "" ? "?" : nt), o
+            if (fail && err != "") printf "      %s\n", err
+          }
+          index($0, "starting nightly retrain") {
+            t = substr($0, 2, 20)
+            if (t == k) next
+            flush()
+            if (t < "2026-11-20") { k = ""; next }
+            k = t; ws = ""; nt = ""; loc = ""; err = ""; exc = ""; ok = 0; fail = 0
+            next
+          }
+          k == "" { next }
+          index($0, "warm-starting from") { ws = $0; sub(/.*\//, "", ws); sub(/^ppo_policy_v1-/, "", ws); sub(/\.pt.*/, "", ws) }
+          index($0, "loaded ") && index($0, " transitions across ") { nt = $0; sub(/.*loaded /, "", nt); sub(/ transitions.*/, "", nt) }
+          index($0, "policy diverged to non-finite outputs at ") { l = $0; sub(/.*non-finite outputs at /, "", l); sub(/ \(n_in_batch.*/, "", l); loc = "diverged at " l }
+          index($0, "FIRST forward pass") { loc = "FIRST forward pass: the warm start was already non-finite" }
+          index($0, "non-finite reward") || index($0, "non-finite obs") { loc = "input guard (non-finite reward or obs)" }
+          index($0, "Original error: ") { e = $0; sub(/.*Original error: /, "", e); gsub(/bot[0-9]+:[A-Za-z0-9_-]+/, "bot<redacted>", e); err = substr(e, 1, 150) }
+          /^[A-Za-z_.]*(Error|Exception): / { x = $0; gsub(/bot[0-9]+:[A-Za-z0-9_-]+/, "bot<redacted>", x); exc = substr(x, 1, 150) }
+          index($0, "training FAILED") { fail = 1 }
+          index($0, "training completed") { ok = 1 }
+          END { flush() }
+          AWK
+          echo "=== cron runs since 2026-11-20: warm start, transitions loaded, where training stopped"
+          awk -f "$A" /var/log/trading-radar-brain-cron.log
+          rm -f "$A"
+          echo "=== forward-pass diagnosis in the backend container (nice 19, one thread, nothing saved)"
+          cd /opt/trading-radar && docker compose exec -T backend nice -n 19 python - <<'PYEOF'
+          # brain-nan-diagnose. Loads .pt files read-only and builds the replay buffer the
+          # way train_brain does. Forward passes on every checkpoint; on the late ones, the
+          # real train_ppo for ONE epoch on in-memory deep copies, result discarded. Saves
+          # no file, writes no DB row, activates nothing.
+          import asyncio, glob, os, sys
+          sys.path.insert(0, "/app")
+          import numpy as np
+          import torch
+          import torch.nn.functional as F
+
+          OVF = 88.72  # exp() overflows float32 above this
+          REPLAY_FROM = "20261120"   # the real-trainer replay runs on checkpoints from here on
+          SEEDS = tuple(range(42, 47))
+
+
+          def analyse(policy, table, obs, actions, rewards, symbols, emb_dim, k=20, seed=42):
+              """Step-0 PPO ratio check: eval-mode log-probs (what train_ppo stores as
+              old_log_probs) against train-mode (dropout on) log-probs of the taken
+              action. An exp() overflow makes the gradient NaN whatever the advantage's
+              sign (exp's backward is grad*result = 0*inf on the branch min() did not
+              pick); a below-mean advantage also makes the loss itself +inf, the
+              other sign leaves the loss finite, so a loss check cannot see it."""
+              for s in sorted(set(symbols)):
+                  if s not in table.symbol_to_id:
+                      table.register_asset(s)
+              ids = torch.tensor([table.symbol_to_id[s] for s in symbols], dtype=torch.long)
+              with torch.no_grad():
+                  live = torch.cat([table.module(ids), obs[:, emb_dim:]], dim=1)
+                  policy.eval()
+                  out = policy(live)
+                  lp_old = F.log_softmax(out.logits, dim=-1).gather(1, actions[:, None]).squeeze(1)
+                  adv = rewards - out.value.reshape(-1)
+                  neg = (adv - adv.mean()) < 0
+                  policy.train()
+                  torch.manual_seed(seed)
+                  d_max, n20, n60, novf, novf_neg = float("-inf"), 0, 0, 0, 0
+                  for _ in range(k):
+                      o2 = policy(live)
+                      lp_new = F.log_softmax(o2.logits, dim=-1).gather(1, actions[:, None]).squeeze(1)
+                      d = lp_new - lp_old
+                      d_max = max(d_max, float(d.max()))
+                      n20 += int((d > 20).sum()); n60 += int((d > 60).sum())
+                      novf += int((d > OVF).sum()); novf_neg += int(((d > OVF) & neg).sum())
+                  policy.eval()
+              a = out.logits.abs().flatten()
+              am = torch.bincount(out.logits.argmax(dim=-1), minlength=out.logits.shape[1]).tolist()
+              return {
+                  "argmax": am,
+                  "max_logit": float(a.max()), "p99_logit": float(torch.quantile(a, 0.99)),
+                  "min_lp_old": float(lp_old.min()), "n_lp_lt_50": int((lp_old < -50).sum()),
+                  "emb_max": float(table.module.weight.detach().abs().max()),
+                  "d_max": d_max, "n_d20": n20, "n_d60": n60, "n_ovf": novf, "n_ovf_neg": novf_neg,
+                  "k": k, "n": len(symbols),
+              }
+
+
+          def replay_first_pass(policy, table, transitions, *, dropout, seeds):
+              """The REAL train_ppo, one epoch (the first pass is where every nightly
+              failure has been), on deep copies of the policy and its table. With
+              dropout=False the copy's Dropout layers are set to p=0, which removes
+              the eval/train gap between old_log_probs and the training forward pass
+              and nothing else. Returns one outcome per seed: "ok", "inner_pass=I batch_start=N"
+              (the minibatch whose forward pass raised, as the nightly log reports
+              it), "first-forward", or the exception type. The TrainResult is
+              discarded: nothing is saved and the loaded objects are not touched."""
+              import copy, dataclasses
+              from app.rl.ppo import TrainConfig, train_ppo
+              base_tab = copy.deepcopy(table)
+              for t in transitions:                  # as train_brain does for symbols the table lacks
+                  base_tab.register_asset(t.symbol)
+              trs = [dataclasses.replace(t, asset_id=base_tab.symbol_to_id[t.symbol]) for t in transitions]
+              out = []
+              for seed in seeds:
+                  pol = copy.deepcopy(policy); tab = copy.deepcopy(base_tab)
+                  if not dropout:
+                      for m in pol.modules():
+                          if isinstance(m, torch.nn.Dropout):
+                              m.p = 0.0
+                  try:
+                      train_ppo(policy=pol, transitions=trs, asset_table=tab,
+                                config=TrainConfig(epochs=1, seed=seed))
+                      out.append("ok")
+                  except ValueError as e:
+                      m = str(e)
+                      if "batch_start=" in m:
+                          out.append(m[m.index("inner_pass="):].split(" (")[0])
+                      elif "FIRST forward pass" in m:
+                          out.append("first-forward")
+                      else:
+                          out.append("ValueError")
+                  except Exception as e:  # noqa: BLE001
+                      out.append(type(e).__name__)
+                  del pol, tab
+              return out
+
+
+          def fmt(name, r):
+              return (f"  {name:<36} max|logit| {r['max_logit']:>9.1f}  p99 {r['p99_logit']:>8.1f}  "
+                      f"min logp_old {r['min_lp_old']:>9.1f} (<-50: {r['n_lp_lt_50']:>5})  "
+                      f"max|emb| {r['emb_max']:>7.2f}  dropout max dlogp {r['d_max']:>8.1f}  "
+                      f">20: {r['n_d20']:>6}  >60: {r['n_d60']:>5}  OVERFLOW: {r['n_ovf']:>5} "
+                      f"(loss +inf on {r['n_ovf_neg']}, finite loss on the rest; NaN gradient on all)  "
+                      f"P(fatal)/batch of 256 {1 - (1 - r['n_ovf'] / (r['k'] * r['n'])) ** 256:.3f}" + "\n"
+                      + "      eval-mode argmax over the buffer, LONG_FULL/LONG_HALF/FLAT/SHORT_HALF/SHORT_FULL: "
+                      + "/".join(str(x) for x in r["argmax"]))
+
+
+          def fmt_replay(on, off):
+              def f(xs):
+                  bad = [x for x in xs if x != "ok"]
+                  return f"{len(bad)}/{len(xs)} failed" + (f" ({', '.join(bad)})" if bad else "")
+              return (f"      real train_ppo, first epoch, in-memory copy: dropout on {f(on)}  |  "
+                      f"dropout off {f(off)}")
+
+
+          async def _buffer(latest):
+              from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+              from app.rl.adapter import AssetEmbeddingTable
+              from app.rl.replay_buffer import load_from_shadow_trades
+              st = torch.load(latest, map_location="cpu", weights_only=False)
+              tab = AssetEmbeddingTable(); tab.load_state_dict(st["asset_table"])
+              w = tab.module.weight.detach().cpu().numpy().astype(np.float32)
+              emb = {aid: w[aid] for aid in tab.symbol_to_id.values()}
+              engine = create_async_engine(os.environ["DATABASE_URL"])
+              sm = async_sessionmaker(engine, expire_on_commit=False)
+              async with sm() as s:
+                  trs = await load_from_shadow_trades(
+                      s, window_days=365, asset_id_for_symbol=tab.symbol_to_id, asset_embeddings=emb)
+              await engine.dispose()
+              return trs
+
+
+          def main():
+              torch.set_num_threads(1)  # stay off the live process's cores
+              from app.rl.adapter import AssetEmbeddingTable
+              from app.rl.obs import EMB_DIM, OBS_DIM
+              from app.rl.policy import PolicyNetwork
+              from app.rl.ppo import _stack_transitions
+              cache = "/app/data/rl-cache"
+              pts = sorted(glob.glob(cache + "/ppo_policy_v1-*.pt"))
+              pts = [p for p in pts if os.path.basename(p) >= "ppo_policy_v1-20261020"]
+              latest = max(pts, key=os.path.getmtime)
+              trs = asyncio.run(_buffer(latest))
+              obs, actions, rewards, _ids = _stack_transitions(trs)
+              syms = [t.symbol for t in trs]
+              print(f"  buffer: {len(trs)} transitions, {len(set(syms))} symbols; "
+                    f"rewards finite {bool(torch.isfinite(rewards).all())}, range "
+                    f"[{float(rewards.min()):.2f}, {float(rewards.max()):.2f}]; obs finite "
+                    f"{bool(torch.isfinite(obs).all())}, max|obs[{EMB_DIM}:]| {float(obs[:, EMB_DIM:].abs().max()):.3f}")
+              print(f"  buffer actions, LONG_FULL/LONG_HALF/FLAT/SHORT_HALF/SHORT_FULL: "
+                    + "/".join(str(x) for x in torch.bincount(actions, minlength=5).tolist()))
+              print(f"  checkpoints since 2026-10-20: {len(pts)}; k=20 dropout passes each, seed 42; "
+                    f"real-trainer replay from {REPLAY_FROM}, seeds {SEEDS[0]}-{SEEDS[-1]}", flush=True)
+              for p in pts:
+                  st = torch.load(p, map_location="cpu", weights_only=False)
+                  w0 = st.get("policy", {}).get("shared.0.weight")
+                  if w0 is None or int(w0.shape[1]) != OBS_DIM:
+                      print(f"  {os.path.basename(p):<36} skipped: obs width {None if w0 is None else int(w0.shape[1])}")
+                      continue
+                  pol = PolicyNetwork(); pol.load_state_dict(st["policy"])
+                  tab = AssetEmbeddingTable(); tab.load_state_dict(st["asset_table"])
+                  name = os.path.basename(p).replace("ppo_policy_v1-", "").replace(".pt", "")
+                  print(fmt(name, analyse(pol, tab, obs, actions, rewards, syms, EMB_DIM)), flush=True)
+                  if name >= REPLAY_FROM:
+                      on = replay_first_pass(pol, tab, trs, dropout=True, seeds=SEEDS)
+                      off = replay_first_pass(pol, tab, trs, dropout=False, seeds=SEEDS)
+                      print(fmt_replay(on, off), flush=True)
+
+
+          if __name__ == "__main__":
+              main()
+          PYEOF
+          NANDIAG
               ;;
             healer-c7-selftest)
               # This ref's code, unpacked beside the deployed app and removed
