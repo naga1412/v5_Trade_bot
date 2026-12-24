@@ -26,7 +26,7 @@ on:
           - test-trade-close-all # market-close every open position on Binance Futures testnet
           - test-trade-verify-keys # READ-ONLY diagnostic: try the vaulted keys against testnet AND live, print Hetzner outbound IP, tell operator exactly what's wrong
           - test-trade-live-round-trip # ⚠ REAL MONEY: opens + auto-closes 0.001 BTC @ 20× on LIVE Binance (~$4 margin, ~$0.06 fees). Requires explicit operator authorization.
-          - test-trade-live-close-all # SAFETY NET: market-closes any open BTCUSDT/ETHUSDT position on LIVE Binance
+          - test-trade-live-close-all # SAFETY NET: market-closes EVERY open position on LIVE Binance (any pair, incl. ones opened by hand). Exits 1 with a FAILED line unless a read-back shows nothing open.
           - enable-live-telegram-approve # ⚠ ENABLES autonomous trading: lowers size 5-10 USDT, mode=telegram-approve, BINANCE_USE_TESTNET=false, restarts backend
           - disable-live-telegram-approve # SAFETY REVERT: back to mode=manual, sizing 20-50, BINANCE_USE_TESTNET=true, restart
           - test-trade-fully-auto-round-trip # ⚠ REAL MONEY: deterministic fully-auto test through the dispatcher → _place_live_order path. ~$5 margin, ~$0.04 fees, auto-closes
@@ -91,6 +91,8 @@ on:
           - brain-status # READ-ONLY (2026-12-13, operator N1). The brain's state from the RUNNING backend: its start, what it logged about the RL checkpoint, the weights on disk, and the nightly cron's outcome and message, night by night since July. Starts, stops, loads and trains nothing.
           - brain-nan-diagnose # READ-ONLY. Why nightly brain training goes non-finite: per cron run since 11-20 the warm start, transitions loaded and where training stopped; then, inside the backend container at nice 19 on one thread, logit size and the PPO-ratio overflow check for every checkpoint since 2026-10-20. Forward passes and in-memory copies only; loads .pt files read-only, never activates, saves nothing, writes nothing to the DB.
           - healer-c7-selftest # SENDS 7 real Telegram messages marked DRILL, to the chat the trade cards go to. Proves the multi-timeframe alarm (healer C7) reaches the operator: loses a real client's connections, loses real MTF reads, and reads the real December outage, then checks Telegram's receipt for each page and that a worse state pages again. Own process, so the live lane's client is not touched; no DB write. Runs THIS REF's code, so it works before the code is deployed. PROD ONLY, ignores TARGET.
+          - liquidation-drill # SENDS 3 real Telegram messages marked DRILL. The RUNNING liquidation monitor walks a made-up LONG to liquidation against an in-memory exchange (nothing reaches Binance, nothing is written): alert, auto-close, and a refused close that must page CANNOT PROTECT. Fails unless the four steps are the ones set up and Telegram took the three pages. PROD ONLY, ignores TARGET.
+          - live-close-all-drill # The deployed close-all against made-up positions on 3 pairs: with one close refused it must exit 1 and name the pair; with all accepted it must exit 0. No Binance call, no vault. PROD ONLY, ignores TARGET.
           - healer-c8-selftest # SENDS 6 real Telegram messages marked DRILL, to the chat the trade cards go to. Proves the market regime alert (healer C8) reaches the operator: replays Bitcoin's real July and November regime changes through the real classifier, detector and healer tick, with only the clock moved, and checks Telegram's receipt for each page. Own process; no DB write. Runs THIS REF's code. PROD ONLY, ignores TARGET.
           - alert-delivery-audit # READ-ONLY (2026-12-13, operator L5). The question is not which severity tiers deliver but which alert PRODUCERS deliver, measured. Per saved backend log (one per container process, scripts/dump_container_log.sh) and the running container: every alert_admin call by level and message (digits as #), and for each critical one whether alert_routing then logged Telegram's message_id or a Telegram failure; every alert that fell to SMTP, which ends there when SMTP is unset. Host scripts: how many sends watchdog.sh / backup.sh / the brain cron attempted and what their logs can say about delivery. Prints counts and redacted message keys only, never raw lines (an httpx error line can hold the bot token). ~30s.
           - telegram-manifest # READ-ONLY (2026-12-13, operator M2). One line per Telegram-bound send since 12-11 00:00Z with its time: backend critical alerts and receipts, card-send failures, brain cron, backup.sh, watchdog.sh, and whether they all use one chat. A receipt is the API accepting a message, not the phone showing it.
@@ -534,8 +536,9 @@ jobs:
                  python /app/host-tools/test_trade_live_round_trip.py"
               ;;
             test-trade-live-close-all)
-              # Safety-net flatten for the live round-trip. Closes any
-              # open BTCUSDT / ETHUSDT position on LIVE Binance.
+              # Emergency flatten: closes EVERY open position on LIVE
+              # Binance, then reads the account back. Exits 1 (FAILED) unless
+              # nothing is left open. Drill: live-close-all-drill.
               ssh -i ~/.ssh/hetzner_key "$USER_DEFAULTED@$HETZNER_HOST" \
                 "cd $DIR_DEFAULTED && docker compose exec -T backend \
                  python /app/host-tools/test_trade_live_close_all.py"
@@ -1663,6 +1666,40 @@ jobs:
               ssh -i ~/.ssh/hetzner_key "$USER_DEFAULTED@$HETZNER_HOST" \
                 "cd $DIR_DEFAULTED && docker compose exec -T backend python /app/scripts/healer_c1_selftest.py"
               ;;
+            liquidation-drill)
+              ssh -i ~/.ssh/hetzner_key "$USER_DEFAULTED@$HETZNER_HOST" bash -s <<'DRILL'
+              docker inspect tr-backend --format 'container created {{.Created}}, started {{.State.StartedAt}}'
+              # Only the drill's own lines and Telegram's receipts: other lines can hold a token.
+              lines() { docker logs --since "$SINCE" tr-backend 2>&1 | grep -E 'liq monitor DRILL|alert_admin \[critical\]: DRILL|alert_routing: telegram delivered|liq monitor: page (NOT delivered|FAILED)'; }
+              SINCE=$(date -u +%FT%TZ)
+              docker exec tr-backend touch /tmp/drill_liquidation
+              for _ in $(seq 1 12); do
+                sleep 10
+                lines | grep -q 'DRILL step 4' && break
+              done
+              sleep 5
+              lines
+              # Rule 2: the drill must have walked the path it set up.
+              for want in 'step 1: mark=79000 buffer=87.5% -> ok' 'step 2: mark=75000 buffer=37.5% -> alert'                           'step 3: mark=72400 buffer=5.0% -> auto_closed' 'step 4: mark=72400 buffer=5.0% -> error'; do
+                lines | grep -qF "DRILL $want" || { echo "FAIL: missing or different: $want"; exit 1; }
+              done
+              lines | grep -qE 'page (NOT delivered|FAILED)' && { echo 'FAIL: a page did not arrive'; exit 1; }
+              got=$(lines | grep -A2 'alert_admin \[critical\]: DRILL' | grep -c 'message_id=[0-9]')
+              [ "$got" -ge 3 ] || { echo "FAIL: $got Telegram receipts for 3 DRILL pages"; exit 1; }
+              echo 'PASS: the running monitor alerted, auto-closed, paged CANNOT PROTECT on a refused close, and Telegram took all three'
+          DRILL
+              ;;
+            live-close-all-drill)
+              ssh -i ~/.ssh/hetzner_key "$USER_DEFAULTED@$HETZNER_HOST" bash -s <<'DRILL'
+              T=/app/host-tools/test_trade_live_close_all.py
+              a_out=$(docker exec tr-backend python "$T" --drill 2>&1); a=$?
+              b_out=$(docker exec tr-backend python "$T" --drill-pass 2>&1); b=$?
+              echo "$a_out"; echo "== exit $a"; echo "$b_out"; echo "== exit $b"
+              echo "$a_out" | grep -q 'DRILL precondition ok: 3 open (BTCUSDT, SOLUSDT, PUMPUSDT)' || { echo 'FAIL: the drill did not get the positions it set up'; exit 1; }
+              [ "$a" = 1 ] && echo "$a_out" | grep -q 'FAILED: 1 still open: PUMPUSDT' || { echo 'FAIL: a refused close did not fail loudly'; exit 1; }
+              [ "$b" = 0 ] && echo "$b_out" | grep -q 'OK: 3 closed, 0 still open' || { echo 'FAIL: a clean close-all did not pass'; exit 1; }
+              echo 'PASS: a refused close exits 1 and names the pair; a clean one exits 0'
+          DRILL
             alert-delivery-audit)
               # READ-ONLY. Counts and redacted keys only: no raw log line
               # leaves the host, because an httpx error line can carry the

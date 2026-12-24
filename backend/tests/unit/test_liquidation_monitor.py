@@ -7,16 +7,21 @@ import pytest
 import sqlalchemy as sa
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 
-from app.exchanges.binance_live import (
-    BinanceLiveClient,
-    PositionState,
-)
+from app.exchanges.binance_live import BinanceLiveClient
 from app.trading.execution.liquidation_monitor import (
     OpenPosition,
     _list_open_positions,
     _write_liquidation_buffer_close,
     evaluate_position,
 )
+
+
+@pytest.fixture(autouse=True)
+def _fresh_pager_state():
+    from app.trading.execution import liquidation_monitor as lm
+    lm._error_paged.clear()
+    yield
+    lm._error_paged.clear()
 
 
 def _pos(**overrides) -> OpenPosition:
@@ -30,161 +35,120 @@ def _pos(**overrides) -> OpenPosition:
     return OpenPosition(**base)
 
 
-def _client_with_position(state: PositionState | None) -> BinanceLiveClient:
-    """Build a BinanceLiveClient whose get_position returns ``state``."""
+def _exchange(
+    *, mark: float | None, entry: float = 80_000.0, liq: float = 72_000.0,
+    amt: float = 0.05, close_status: int = 200, flat: bool = False,
+    closes: list[str] | None = None,
+) -> BinanceLiveClient:
+    """A Binance whose positionRisk row looks like the real one.
 
+    Binance's ``entryPrice`` is where the position was opened and does not
+    move. ``markPrice`` is the price now. The old tests moved
+    ``entryPrice`` instead, which Binance never does, so they passed while
+    the monitor could not trip.
+    """
     def handler(req: httpx.Request) -> httpx.Response:
-        if state is None:
-            return httpx.Response(200, json=[{
-                "symbol": "BTCUSDT", "positionAmt": "0",
-                "entryPrice": "0", "leverage": "1",
-                "liquidationPrice": "0", "unRealizedProfit": "0",
-            }])
-        return httpx.Response(200, json=[{
-            "symbol": state.symbol,
-            "positionAmt": str(state.position_amt),
-            "entryPrice": str(state.entry_price),
-            "leverage": str(state.leverage),
-            "liquidationPrice": str(state.liquidation_price),
-            "unRealizedProfit": str(state.unrealized_pnl),
-        }])
+        url = str(req.url)
+        if "/positionRisk" in url:
+            row = {
+                "symbol": "BTCUSDT", "positionAmt": "0" if flat else str(amt),
+                "entryPrice": str(entry), "leverage": "10",
+                "liquidationPrice": str(liq), "unRealizedProfit": "0",
+            }
+            if mark is not None:
+                row["markPrice"] = str(mark)
+            return httpx.Response(200, json=[row])
+        if "/order" in url:
+            if closes is not None:
+                closes.append(req.url.params.get("side") or "")
+            if close_status != 200:
+                return httpx.Response(close_status, json={"msg": "rejected"})
+            return httpx.Response(200, json={
+                "orderId": 999, "symbol": "BTCUSDT", "side": "SELL",
+                "executedQty": str(amt), "avgPrice": "72390.5",
+                "status": "FILLED",
+            })
+        return httpx.Response(404)
+
     return BinanceLiveClient(
         api_key="k", api_secret="s",
         http=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
     )
 
 
-# ---- Healthy: buffer above threshold ------------------------------------
+async def _evaluate(client: BinanceLiveClient, **pos) -> tuple[object, list[str]]:
+    said: list[str] = []
+
+    async def notify(msg: str) -> bool:
+        said.append(msg)
+        return True
+
+    try:
+        out = await evaluate_position(pos=_pos(**pos), binance=client, notify=notify)
+    finally:
+        await client.aclose()
+    return out, said
+
+
+# ---- The price moving toward liquidation --------------------------------
 
 
 @pytest.mark.asyncio
 async def test_healthy_position_returns_ok() -> None:
-    state = PositionState(
-        symbol="BTCUSDT", position_amt=0.05,
-        entry_price=80_000, leverage=10,
-        liquidation_price=72_000,  # 10% below entry
-        unrealized_pnl=0,
-    )
-    client = _client_with_position(state)
-    try:
-        out = await evaluate_position(pos=_pos(), binance=client)
-    finally:
-        await client.aclose()
+    out, said = await _evaluate(_exchange(mark=79_000))  # buffer 87.5%
     assert out.action == "ok"
-
-
-# ---- Already closed externally ------------------------------------------
+    assert said == []
 
 
 @pytest.mark.asyncio
 async def test_no_position_on_binance_returns_ok_with_note() -> None:
-    client = _client_with_position(None)
-    try:
-        out = await evaluate_position(pos=_pos(), binance=client)
-    finally:
-        await client.aclose()
+    out, _ = await _evaluate(_exchange(mark=79_000, flat=True))
     assert out.action == "ok"
     assert "no longer open" in out.detail
 
 
-# ---- Warning zone: alert but don't close --------------------------------
-
-
 @pytest.mark.asyncio
-async def test_alert_when_buffer_below_threshold_but_above_auto_close() -> None:
-    """Original distance entry$80k -> liq$72k = $8k. Current price $77k →
-    distance $5k, buffer 5/8 = 62.5% — fine.
-    Drop current to $74k → distance $2k, buffer 2/8 = 25% < 50% threshold,
-    > 10% auto-close → alert action."""
-    state = PositionState(
-        symbol="BTCUSDT", position_amt=0.05,
-        entry_price=74_000,  # current proxy
-        leverage=10,
-        liquidation_price=72_000,
-        unrealized_pnl=-100,
-    )
-    client = _client_with_position(state)
-    notifications: list[str] = []
-
-    async def notify(msg: str) -> None:
-        notifications.append(msg)
-
-    try:
-        out = await evaluate_position(
-            pos=_pos(entry_price=80_000), binance=client, notify=notify,
-        )
-    finally:
-        await client.aclose()
+async def test_alerts_when_the_mark_price_nears_liquidation() -> None:
+    """Entry $80k, liquidation $72k: $8k of room. Mark $75k leaves $3k,
+    37.5% < 50%, above the 10% auto-close."""
+    out, said = await _evaluate(_exchange(mark=75_000))
     assert out.action == "alert"
-    assert len(notifications) == 1
-    assert "liq-near" in notifications[0]
-
-
-# ---- Auto-close zone: < 10% buffer → close + notify --------------------
+    assert len(said) == 1 and "liq-near" in said[0] and "37.5%" in said[0]
 
 
 @pytest.mark.asyncio
-async def test_auto_close_when_buffer_below_10pct() -> None:
-    """Original distance $8k. Current $72.5k → distance $0.5k, buffer 6.25%.
-    Below 10% → auto-close fires."""
-    state = PositionState(
-        symbol="BTCUSDT", position_amt=0.05,
-        entry_price=72_500,
-        leverage=10,
-        liquidation_price=72_000,
-        unrealized_pnl=-200,
-    )
-    closed_orders: list[dict] = []
-
-    def handler(req: httpx.Request) -> httpx.Response:
-        url = str(req.url)
-        if "/positionRisk" in url:
-            return httpx.Response(200, json=[{
-                "symbol": "BTCUSDT",
-                "positionAmt": str(state.position_amt),
-                "entryPrice": str(state.entry_price),
-                "leverage": str(state.leverage),
-                "liquidationPrice": str(state.liquidation_price),
-                "unRealizedProfit": str(state.unrealized_pnl),
-            }])
-        if "/order" in url:
-            closed_orders.append({
-                "side": req.url.params.get("side"),
-                "reduceOnly": req.url.params.get("reduceOnly"),
-            })
-            return httpx.Response(200, json={
-                "orderId": 999, "symbol": "BTCUSDT", "side": "SELL",
-                "executedQty": "0.05", "avgPrice": "72500",
-                "status": "FILLED",
-            })
-        return httpx.Response(404)
-
-    client = BinanceLiveClient(
-        api_key="k", api_secret="s",
-        http=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
-    )
-    notifications: list[str] = []
-
-    async def notify(msg: str) -> None:
-        notifications.append(msg)
-
-    try:
-        out = await evaluate_position(
-            pos=_pos(entry_price=80_000), binance=client, notify=notify,
-        )
-    finally:
-        await client.aclose()
+async def test_auto_closes_when_the_mark_price_is_within_ten_percent() -> None:
+    """Mark $72.4k leaves $400 of $8k: 5%."""
+    closes: list[str] = []
+    out, said = await _evaluate(_exchange(mark=72_400, closes=closes))
     assert out.action == "auto_closed"
-    assert len(closed_orders) == 1
-    assert closed_orders[0]["side"] == "SELL"
-    assert closed_orders[0]["reduceOnly"] == "true"
-    assert any("AUTO-CLOSED" in n for n in notifications)
-    # TIER 1 (defect sweep 2026-08-06): the mark price used for the
-    # buffer calc must be threaded out so the DB write can compute pnl.
-    assert out.exit_price == pytest.approx(72_500.0)
+    assert closes == ["SELL"]
+    assert any("AUTO-CLOSED" in m and "5.0%" in m for m in said)
+    # the close's own fill, not a price from before it
+    assert out.exit_price == pytest.approx(72_390.5)
 
 
-# ---- Binance API failure ------------------------------------------------
+@pytest.mark.asyncio
+async def test_a_short_nearing_liquidation_from_below_alerts() -> None:
+    """SHORT entry $80k, liquidation $88k; mark $85k leaves $3k of $8k."""
+    out, _ = await _evaluate(
+        _exchange(mark=85_000, liq=88_000, amt=-0.05), direction="SHORT",
+    )
+    assert out.action == "alert"
+
+
+@pytest.mark.asyncio
+async def test_an_unread_mark_price_is_an_error_not_a_healthy_buffer() -> None:
+    out, _ = await _evaluate(_exchange(mark=None))
+    assert out.action == "error"
+    assert "mark price" in out.detail
+
+
+@pytest.mark.asyncio
+async def test_a_failed_auto_close_is_an_error() -> None:
+    out, _ = await _evaluate(_exchange(mark=72_400, close_status=400))
+    assert out.action == "error"
+    assert "auto-close failed" in out.detail
 
 
 @pytest.mark.asyncio
@@ -195,11 +159,238 @@ async def test_binance_error_returns_error_outcome() -> None:
         api_key="k", api_secret="s",
         http=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
     )
-    try:
-        out = await evaluate_position(pos=_pos(), binance=client)
-    finally:
-        await client.aclose()
+    out, _ = await _evaluate(client)
     assert out.action == "error"
+
+
+# ---- The loop: an error reaches the operator ----------------------------
+
+
+class _Stop(Exception):
+    pass
+
+
+async def _run_loop(monkeypatch, exchange_for_tick, *, ticks: int, notify=None,
+                    positions=None, now=None):
+    """Run the real loop for `ticks` ticks over one open position."""
+    from app.trading.execution import liquidation_monitor as lm
+
+    beats: list[tuple[str, dict]] = []
+
+    async def fake_beat(_sf, name, *, status, details):
+        beats.append((status, details))
+
+    async def fake_list(_session):
+        return positions if positions is not None else [_pos()]
+
+    class _Sess:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            return False
+
+    n = {"tick": 0}
+
+    async def sleep(_s):
+        if n["tick"] >= ticks:
+            raise _Stop
+        n["tick"] += 1
+        if now is not None:
+            monkeypatch.setattr(lm, "_now", lambda: now(n["tick"]))
+
+    monkeypatch.setattr(lm, "record_heartbeat", fake_beat)
+    monkeypatch.setattr(lm, "_list_open_positions", fake_list)
+    with pytest.raises(_Stop):
+        await lm.run_liquidation_monitor_loop(
+            session_factory=lambda: _Sess(),
+            binance_factory=lambda: exchange_for_tick(n["tick"]),
+            notify=notify, _sleep=sleep,
+        )
+    return beats
+
+
+@pytest.mark.asyncio
+async def test_an_error_pages_and_the_heartbeat_says_error(monkeypatch) -> None:
+    said: list[str] = []
+
+    async def notify(msg: str) -> bool:
+        said.append(msg)
+        return True
+
+    beats = await _run_loop(
+        monkeypatch, lambda _t: _exchange(mark=None), ticks=1, notify=notify,
+    )
+    assert len(said) == 1
+    assert "CANNOT PROTECT" in said[0] and "BTC/USDT" in said[0]
+    assert beats[-1][0] == "error"
+    assert beats[-1][1]["errors"]
+
+
+@pytest.mark.asyncio
+async def test_a_check_that_raises_pages_too(monkeypatch) -> None:
+    """A network error is not a BinanceLiveError; it must not vanish either."""
+    said: list[str] = []
+
+    async def notify(msg: str) -> bool:
+        said.append(msg)
+        return True
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("no route")
+
+    def exchange(_t):
+        return BinanceLiveClient(
+            api_key="k", api_secret="s",
+            http=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+        )
+
+    beats = await _run_loop(monkeypatch, exchange, ticks=1, notify=notify)
+    assert len(said) == 1 and "CANNOT PROTECT" in said[0] and "no route" in said[0]
+    assert beats[-1][0] == "error"
+
+
+@pytest.mark.asyncio
+async def test_a_tick_that_fails_outright_pages(monkeypatch) -> None:
+    from app.trading.execution import liquidation_monitor as lm
+    said: list[str] = []
+
+    async def notify(msg: str) -> bool:
+        said.append(msg)
+        return True
+
+    async def db_down(_session):
+        raise RuntimeError("database unreachable")
+
+    beats: list[tuple[str, dict]] = []
+
+    async def fake_beat(_sf, name, *, status, details):
+        beats.append((status, details))
+
+    class _Sess:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            return False
+
+    n = {"t": 0}
+
+    async def sleep(_s):
+        n["t"] += 1
+        if n["t"] > 1:
+            raise _Stop
+
+    monkeypatch.setattr(lm, "record_heartbeat", fake_beat)
+    monkeypatch.setattr(lm, "_list_open_positions", db_down)
+    with pytest.raises(_Stop):
+        await lm.run_liquidation_monitor_loop(
+            session_factory=lambda: _Sess(), binance_factory=lambda: None,
+            notify=notify, _sleep=sleep,
+        )
+    assert len(said) == 1 and "FAILED its check" in said[0]
+    assert beats == [("error", {"error": "database unreachable"})]
+
+
+@pytest.mark.asyncio
+async def test_an_error_that_lasts_pages_again_every_ten_minutes(monkeypatch) -> None:
+    from datetime import timedelta
+    t0 = datetime(2026, 12, 12, 9, 0, tzinfo=timezone.utc)
+    said: list[str] = []
+
+    async def notify(msg: str) -> bool:
+        said.append(msg)
+        return True
+
+    # ticks every 30s: 0s, 30s, ... 600s is tick 21
+    await _run_loop(
+        monkeypatch, lambda _t: _exchange(mark=None), ticks=22, notify=notify,
+        now=lambda tick: t0 + timedelta(seconds=30 * (tick - 1)),
+    )
+    assert len(said) == 2
+
+
+@pytest.mark.asyncio
+async def test_recovery_clears_it_so_the_next_error_pages_at_once(monkeypatch) -> None:
+    said: list[str] = []
+
+    async def notify(msg: str) -> bool:
+        said.append(msg)
+        return True
+
+    marks = {1: None, 2: 79_000, 3: None}
+    await _run_loop(
+        monkeypatch, lambda t: _exchange(mark=marks[t]), ticks=3, notify=notify,
+    )
+    assert sum("CANNOT PROTECT" in m for m in said) == 2
+
+
+@pytest.mark.asyncio
+async def test_a_trip_reaches_telegram_when_nobody_wired_a_notifier(monkeypatch) -> None:
+    """main.py started the monitor with no notifier, so a trip only logged."""
+    from app.ops import alert_routing
+
+    sent: list[tuple[str, str]] = []
+
+    async def fake_alert(message: str, *, level: str = "warning") -> bool:
+        sent.append((level, message))
+        return True
+
+    monkeypatch.setattr(alert_routing, "alert_admin", fake_alert)
+    await _run_loop(monkeypatch, lambda _t: _exchange(mark=75_000), ticks=1)
+    assert [lvl for lvl, _ in sent] == ["critical"]
+    assert "liq-near" in sent[0][1]
+
+
+@pytest.mark.asyncio
+async def test_an_undelivered_page_is_logged_as_an_error(monkeypatch, caplog) -> None:
+    async def notify(msg: str) -> bool:
+        return False
+
+    with caplog.at_level("ERROR"):
+        await _run_loop(
+            monkeypatch, lambda _t: _exchange(mark=75_000), ticks=1, notify=notify,
+        )
+    assert any("NOT delivered" in r.getMessage() for r in caplog.records)
+
+
+# ---- Drill: the running loop, a simulated approach, the real pager -------
+
+
+@pytest.mark.asyncio
+async def test_the_drill_walks_a_price_to_liquidation(monkeypatch, tmp_path) -> None:
+    from app.trading.execution import liquidation_monitor as lm
+
+    drill = tmp_path / "drill_liquidation"
+    drill.touch()
+    monkeypatch.setattr(lm, "DRILL_FILE", drill)
+    said: list[str] = []
+
+    async def notify(msg: str) -> bool:
+        said.append(msg)
+        return True
+
+    def no_binance(_t):
+        raise AssertionError("the drill must never build a real Binance client")
+
+    await _run_loop(monkeypatch, no_binance, ticks=1, notify=notify, positions=[])
+    assert not drill.exists()
+    assert all(m.startswith("DRILL. ") for m in said)
+    assert [m.split()[1] for m in said] == ["⚠️", "🔥", "🚨"]
+    assert "37.5%" in said[0] and "5.0%" in said[1] and "auto-close failed" in said[2]
+
+
+@pytest.mark.asyncio
+async def test_the_drill_steps_are_what_it_meant_to_create() -> None:
+    from app.trading.execution import liquidation_monitor as lm
+
+    async def notify(msg: str) -> bool:
+        return True
+
+    steps = await lm.run_drill(notify)
+    assert [(round(s.buffer, 4), s.outcome.action) for s in steps] == [
+        (0.875, "ok"), (0.375, "alert"), (0.05, "auto_closed"), (0.05, "error"),
+    ]
 
 
 # ---- Regression: May-bug legacy rows must NOT be polled -----------------
