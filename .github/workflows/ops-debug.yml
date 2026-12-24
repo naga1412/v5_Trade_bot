@@ -1668,6 +1668,7 @@ jobs:
               [ "$b" = 0 ] && echo "$b_out" | grep -q 'OK: 3 closed, 0 still open' || { echo 'FAIL: a clean close-all did not pass'; exit 1; }
               echo 'PASS: a refused close exits 1 and names the pair; a clean one exits 0'
           DRILL
+              ;;
             alert-delivery-audit)
               # READ-ONLY. Counts and redacted keys only: no raw log line
               # leaves the host, because an httpx error line can carry the
@@ -1831,6 +1832,7 @@ jobs:
               tar -C backend -cz app scripts/healer_c7_selftest.py scripts/alerts_drill.py \
                 | ssh -i ~/.ssh/hetzner_key "$USER_DEFAULTED@$HETZNER_HOST" \
                   "docker exec -i tr-backend sh -c 'rm -rf /tmp/alerts && mkdir /tmp/alerts && tar xz -C /tmp/alerts && cd /tmp/alerts && python scripts/alerts_drill.py; rc=\$?; rm -rf /tmp/alerts; exit \$rc'"
+              ;;
             brain-status)
               # READ-ONLY (2026-12-13, operator N1). The brain's state taken from
               # the RUNNING backend and the host, not from config or docs: when
