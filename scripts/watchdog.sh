@@ -49,6 +49,9 @@ log() { echo "[$(ts)] $1" | tee -a "$LOG_FILE"; }
 
 # Track findings so we send one summary alert per run.
 ALERTS=()
+# One-off happenings, as opposed to a state that lasts. Sent every time and
+# never remembered, so they neither mute an alert nor get muted by one.
+EVENTS=()
 ACTIONS=()
 
 notify_telegram() {
@@ -57,10 +60,17 @@ notify_telegram() {
     log "telegram unset; skipping notify ($emoji $msg)"
     return 0
   fi
-  curl -s -X POST \
+  local id
+  id=$(curl -s -m 20 -X POST \
     "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
     -d chat_id="${TELEGRAM_CHAT_ID}" \
-    --data-urlencode "text=${emoji} watchdog: ${msg}" >/dev/null || true
+    --data-urlencode "text=${emoji} watchdog: ${msg}" 2>/dev/null \
+    | grep -o '"message_id":[0-9]*' | head -n 1 | cut -d: -f2)
+  if [ -z "$id" ]; then
+    log "telegram send FAILED ($emoji)"
+    return 1
+  fi
+  log "telegram accepted message_id=$id ($emoji)"
 }
 
 run() {
@@ -95,10 +105,50 @@ check_containers() {
     # Operator must investigate via logs.
     return
   fi
+}
 
-  if [ "$restart_count" -gt 5 ]; then
-    ALERTS+=("backend RestartCount=$restart_count in 24h")
+# ============================================================
+# Check 1b: Has docker restarted the backend since the last tick?
+# ============================================================
+# Docker restarts a killed backend within seconds, so by the next tick it
+# looks healthy. RestartCount only counts those restarts: a deploy makes a new
+# container at 0, and "docker compose restart" sets it back to 0. The start
+# time is compared too, because after such a reset the count can climb back to
+# the number seen last time.
+RESTART_STATE_FILE="$STATE_DIR/backend-restarts"
+RESTART_STATE=""
+check_backend_restarts() {
+  local id count started
+  read -r id count started < <(docker inspect tr-backend \
+    --format '{{.Id}} {{.RestartCount}} {{.State.StartedAt}}' 2>/dev/null)
+  [[ "${count:-}" =~ ^[0-9]+$ ]] || return
+
+  local old_id="" old_count=0 old_started="" since
+  since=$(( $(date +%s) - 86400 ))
+  if [ -f "$RESTART_STATE_FILE" ]; then
+    read -r old_id old_count old_started since < "$RESTART_STATE_FILE"
   fi
+  RESTART_STATE="$id $count $started $(date +%s)"
+  if [ "$id" != "$old_id" ] || [ "$count" -lt "$old_count" ]; then
+    old_count=0
+  fi
+  if [ "$count" -eq 0 ] || { [ "$id" = "$old_id" ] && [ "$started" = "$old_started" ]; }; then
+    return
+  fi
+  local rose=$((count - old_count))
+  [ "$rose" -gt 0 ] || rose=1
+
+  # The kernel names the container on one line and the process on the next.
+  local kill reason
+  kill=$(journalctl -k -o short-iso --no-pager --since "@$since" 2>/dev/null \
+    | grep -A 3 "oom-kill:.*docker-$id" | grep 'Killed process' | tail -n 1)
+  if [ -n "$kill" ]; then
+    reason="the server ran out of memory and the kernel killed it at ${kill:11:8} UTC, holding $(
+      echo "$kill" | sed -n 's/.*anon-rss:\([0-9]*\)kB.*/\1/p' | awk '{printf "%.1f GB", $1/1048576}')"
+  else
+    reason="the kernel log shows no out-of-memory kill, so the process stopped by itself; its log has the reason"
+  fi
+  EVENTS+=("backend-restarted by docker, $rose time(s) since the last check; last start ${started:11:8} UTC. Reason: $reason. Restarts since the last deploy or manual restart: $count.")
 }
 
 # ============================================================
@@ -282,6 +332,7 @@ check_in_process_watchdog() {
 # ============================================================
 log "▶ watchdog tick$([ $DRY_RUN = 1 ] && echo ' (dry-run)')"
 
+check_backend_restarts
 check_containers
 check_postgres
 check_health_endpoint
@@ -342,6 +393,17 @@ printf '%s\n' "${ALERTS[@]}" > "$PREV_ALERTS_FILE"
 # ============================================================
 # Telegram dispatch (one message per state-change category).
 # ============================================================
+
+# 🔁 Events. The restart state is saved only once the message is accepted, so a
+# failed send is tried again next tick.
+EVENTS_SENT=1
+for e in "${EVENTS[@]}"; do
+  log "EVENT: $e"
+  notify_telegram "🔁" "$e" || EVENTS_SENT=0
+done
+if [ "$EVENTS_SENT" = "1" ] && [ -n "$RESTART_STATE" ]; then
+  echo "$RESTART_STATE" > "$RESTART_STATE_FILE"
+fi
 
 # ✅ Recoveries: previous-tick alerts that are gone this tick. This is
 # the positive-confirmation signal the operator asked for — silence
@@ -406,19 +468,20 @@ fi
 # If we have zero alerts AND zero actions this tick AND we haven't sent
 # a heartbeat in 24h, send one. Operator gets a single "✓ N ticks clean"
 # Telegram per day so silence is unambiguous.
-if [ "${#ALERTS[@]}" -eq 0 ] && [ "${#ACTIONS[@]}" -eq 0 ]; then
+if [ "${#ALERTS[@]}" -eq 0 ] && [ "${#ACTIONS[@]}" -eq 0 ] && [ "${#EVENTS[@]}" -eq 0 ]; then
   log "✓ all clear"
   last_hb=$(cat "$HEARTBEAT_FILE" 2>/dev/null || echo 0)
   now_unix=$(date +%s)
   age=$((now_unix - last_hb))
   if [ "$age" -ge "$HEARTBEAT_INTERVAL_SECONDS" ]; then
-    notify_telegram "💚" "all systems clean — heartbeat $(ts)"
-    echo "$now_unix" > "$HEARTBEAT_FILE"
-    log "heartbeat sent"
+    if notify_telegram "💚" "all systems clean — heartbeat $(ts)"; then
+      echo "$now_unix" > "$HEARTBEAT_FILE"
+      log "heartbeat sent"
+    fi
   fi
 fi
 
 # Always log a summary line.
-log "DONE: alerts=${#ALERTS[@]} new=${#NEW_ALERTS[@]} persisting=${#PERSISTING_ALERTS[@]} resolved=${#RESOLVED_ALERTS[@]} actions=${#ACTIONS[@]}"
+log "DONE: events=${#EVENTS[@]} alerts=${#ALERTS[@]} new=${#NEW_ALERTS[@]} persisting=${#PERSISTING_ALERTS[@]} resolved=${#RESOLVED_ALERTS[@]} actions=${#ACTIONS[@]}"
 
 exit 0
