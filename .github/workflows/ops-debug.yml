@@ -1904,6 +1904,10 @@ jobs:
           echo "== kernel out-of-memory records since 12-13"
           journalctl -k --since "2026-12-13" --no-pager -o short-iso 2>/dev/null | grep -iE "out of memory|oom-kill|killed process" | cut -c1-330 | tail -40
           echo "== backend rss now"; docker stats --no-stream --format '{{.Name}} {{.MemUsage}} {{.MemPerc}}'
+          echo "== workers the in-process watchdog called DEAD, 12-13 to now"
+          { zcat /var/backups/trading-radar/container-logs/tr-backend_20261213T*_to_20261224T*; zcat /var/backups/trading-radar/container-logs/tr-backend_20261224T07*; docker logs -t $C 2>&1; } \
+            | grep -aE '^[^ ]* *(  )?- |action=' | grep -aE 'action=|stale|heartbeat_error' | grep -avE 'https?:|bot[0-9]' \
+            | sed -E 's/^([0-9-]{10})T[^ ]* /\1 /; s/[0-9.]+s/Ns/g; s/streak[= ][0-9]+/streak N/g' | cut -c1-170 | sort | uniq -c | sort -rn | head -40
           R='s/[0-9]{6,}:[A-Za-z0-9_-]{20,}/<token>/g'
           echo "== host watchdog messages since 12-13 (it keeps no message ids)"
           grep -aE '^\[2026-12-(1[3-9]|2[0-9])T' /var/log/trading-radar-watchdog.log \
