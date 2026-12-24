@@ -89,6 +89,7 @@ on:
           - brain-status # READ-ONLY (2026-12-13, operator N1). The brain's state from the RUNNING backend: its start, what it logged about the RL checkpoint, the weights on disk, and the nightly cron's outcome and message, night by night since July. Starts, stops, loads and trains nothing.
           - brain-nan-diagnose # READ-ONLY. Why nightly brain training goes non-finite: per cron run since 11-20 the warm start, transitions loaded and where training stopped; then, inside the backend container at nice 19 on one thread, logit size and the PPO-ratio overflow check for every checkpoint since 2026-10-20. Forward passes and in-memory copies only; loads .pt files read-only, never activates, saves nothing, writes nothing to the DB.
           - healer-c7-selftest # SENDS 7 real Telegram messages marked DRILL, to the chat the trade cards go to. Proves the multi-timeframe alarm (healer C7) reaches the operator: loses a real client's connections, loses real MTF reads, and reads the real December outage, then checks Telegram's receipt for each page and that a worse state pages again. Own process, so the live lane's client is not touched; no DB write. Runs THIS REF's code, so it works before the code is deployed. PROD ONLY, ignores TARGET.
+          - healer-c8-selftest # SENDS 6 real Telegram messages marked DRILL, to the chat the trade cards go to. Proves the market regime alert (healer C8) reaches the operator: replays Bitcoin's real July and November regime changes through the real classifier, detector and healer tick, with only the clock moved, and checks Telegram's receipt for each page. Own process; no DB write. Runs THIS REF's code. PROD ONLY, ignores TARGET.
           - alert-delivery-audit # READ-ONLY (2026-12-13, operator L5). The question is not which severity tiers deliver but which alert PRODUCERS deliver, measured. Per saved backend log (one per container process, scripts/dump_container_log.sh) and the running container: every alert_admin call by level and message (digits as #), and for each critical one whether alert_routing then logged Telegram's message_id or a Telegram failure; every alert that fell to SMTP, which ends there when SMTP is unset. Host scripts: how many sends watchdog.sh / backup.sh / the brain cron attempted and what their logs can say about delivery. Prints counts and redacted message keys only, never raw lines (an httpx error line can hold the bot token). ~30s.
           - telegram-manifest # READ-ONLY (2026-12-13, operator M2). One line per Telegram-bound send since 12-11 00:00Z with its time: backend critical alerts and receipts, card-send failures, brain cron, backup.sh, watchdog.sh, and whether they all use one chat. A receipt is the API accepting a message, not the phone showing it.
           - healer-c7-live-drill # SENDS 1 real Telegram message marked DRILL. Makes the RUNNING backend raise its own multi-timeframe alarm (healer C7) with the reading it has, and fails unless the log of that process shows the alarm and Telegram's receipt for it. healer-c7-selftest runs in its own process, so it cannot show this. Takes up to 6 minutes. PROD ONLY, ignores TARGET.
@@ -2113,6 +2114,15 @@ jobs:
             healer-c7-selftest)
               # This ref's code, unpacked beside the deployed app and removed
               # afterwards. See backend/scripts/healer_c7_selftest.py.
-              tar -C backend -cz app scripts/healer_c7_selftest.py                 | ssh -i ~/.ssh/hetzner_key "$USER_DEFAULTED@$HETZNER_HOST"                   "docker exec -i tr-backend sh -c 'rm -rf /tmp/c7 && mkdir /tmp/c7 && tar xz -C /tmp/c7 && cd /tmp/c7 && python scripts/healer_c7_selftest.py; rc=\$?; rm -rf /tmp/c7; exit \$rc'"
+              tar -C backend -cz app scripts/healer_c7_selftest.py \
+                | ssh -i ~/.ssh/hetzner_key "$USER_DEFAULTED@$HETZNER_HOST" \
+                  "docker exec -i tr-backend sh -c 'rm -rf /tmp/c7 && mkdir /tmp/c7 && tar xz -C /tmp/c7 && cd /tmp/c7 && python scripts/healer_c7_selftest.py; rc=\$?; rm -rf /tmp/c7; exit \$rc'"
+              ;;
+            healer-c8-selftest)
+              # This ref's code, unpacked beside the deployed app and removed
+              # afterwards. See backend/scripts/healer_c8_selftest.py.
+              tar -C backend -cz app scripts/healer_c7_selftest.py scripts/healer_c8_selftest.py \
+                | ssh -i ~/.ssh/hetzner_key "$USER_DEFAULTED@$HETZNER_HOST" \
+                  "docker exec -i tr-backend sh -c 'rm -rf /tmp/c8 && mkdir /tmp/c8 && tar xz -C /tmp/c8 && cd /tmp/c8 && python scripts/healer_c8_selftest.py; rc=\$?; rm -rf /tmp/c8; exit \$rc'"
               ;;
           esac
