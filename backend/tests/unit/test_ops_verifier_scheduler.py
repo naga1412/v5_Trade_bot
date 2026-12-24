@@ -415,3 +415,32 @@ async def test_verifier_reports_no_break_when_chain_actually_intact(
         )
 
     assert alerts == []
+
+
+@pytest.mark.asyncio
+async def test_a_run_says_it_has_started_before_it_checks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A stale verifier is restarted by the watchdog every five minutes, and a
+    restart cancels a run. The beat at the start stops it being stale."""
+    order: list[str] = []
+
+    async def beat(_f: Any, _name: str, *, status: str = "ok", **_k: Any) -> None:
+        order.append(status)
+
+    async def check(_f: Any) -> None:
+        order.append("checked")
+
+    async def awake() -> bool:
+        return False
+
+    async def sleep(_s: float) -> None:
+        if order:
+            raise asyncio.CancelledError
+
+    monkeypatch.setattr(vs, "record_heartbeat", beat)
+    monkeypatch.setattr(vs, "_check_all_chains", check)
+    monkeypatch.setattr("app.ops.pause_state.is_paused", awake)
+    with pytest.raises(asyncio.CancelledError):
+        await run_audit_verifier_loop(None, _sleep=sleep)  # type: ignore[arg-type]
+    assert order == ["in_progress", "checked", "ok"]
