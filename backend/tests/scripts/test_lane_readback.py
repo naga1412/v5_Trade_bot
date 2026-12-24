@@ -8,17 +8,27 @@ hand-derived.
 """
 from __future__ import annotations
 
+import re
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
+import scripts.lane_readback as lane_readback
 from scripts.lane_readback import (
     bars_behind,
     bars_due,
+    c3_predates_fleet,
+    c3_reading,
+    established_to,
+    fetch_log_summary,
     flip_bar,
     known,
     lane_runs,
     lane_state,
     low_side_reading,
+    mtf_coverage,
+    mtf_coverage_note,
     off_hour_share,
+    off_hour_writers,
     parse_docker_time,
     parse_env_lines,
     percentile,
@@ -47,11 +57,32 @@ def test_percentile_is_postgres_percentile_cont() -> None:
     assert percentile([], 0.5) is None
 
 
-def test_window_A_fires_ABOVE_40_not_at_it() -> None:
-    """"> 40 cards/day" is the operator's wording: 40 does not fire, 41 does."""
+def test_looks_ABOVE_40_not_at_it() -> None:
+    """"> 40 cards/day" is the operator's wording: 40 does not, 41 does."""
     forty = [_at(1 + i * 0.1) for i in range(40)]
-    assert volume_trigger(forty, FLIP, _at(30))["fired_a"] is False
-    assert volume_trigger(forty + [_at(5)], FLIP, _at(30))["fired_a"] is True
+    assert volume_trigger(forty, FLIP, _at(30))["look"] is False
+    assert volume_trigger(forty + [_at(5)], FLIP, _at(30))["look"] is True
+
+
+def test_goes_on_watching_after_the_flips_own_day() -> None:
+    """It used to stop for good 24 hours after the flip."""
+    day_four = [_at(96 + i * 0.1) for i in range(41)]
+    vt = volume_trigger(day_four, FLIP, _at(101))
+    assert (vt["window_a"], vt["last_24h"], vt["look"]) == (0, 41, True)
+    assert volume_trigger(day_four, FLIP, _at(125))["look"] is False
+
+
+def test_cards_from_before_the_flip_never_count() -> None:
+    before = [_at(-i * 0.1) for i in range(41)]
+    assert volume_trigger(before, FLIP, _at(1))["look"] is False
+
+
+def test_volume_alone_never_recommends_a_revert() -> None:
+    """Amendment D: 40 a day is ordinary once the regime gate lifts."""
+    src = Path(lane_readback.__file__).read_text(encoding="utf8")
+    said = src[src.index('if vt["look"]:'):src.index("if med is not None and med >")]
+    assert "UNRESOLVED, not a revert signal" in said
+    assert "RECOMMEND" not in said
 
 
 def test_window_B_catches_the_rate_DEDUP_CARRYOVER_hides_from_window_A() -> None:
@@ -59,14 +90,14 @@ def test_window_B_catches_the_rate_DEDUP_CARRYOVER_hides_from_window_A() -> None
 
     Dedup has no timeframe in its key, so 1h sends from before the flip
     hold 15m sends down for up to 12h. Here hours 0-12 send nothing and
-    hours 12-24 send 21: A = 21 (quiet), B = 21 -> 42/day (> 40, fires).
-    At 20 in hours 12-24 -> 40/day, which does not fire.
+    hours 12-24 send 21: A = 21 (quiet), B = 21 -> 42/day (> 40, a look).
+    At 20 in hours 12-24 -> 40/day, which is not.
     """
     late21 = [_at(12 + i * 0.5) for i in range(21)]
     vt = volume_trigger(late21, FLIP, _at(25))
-    assert (vt["window_a"], vt["fired_a"]) == (21, False)
-    assert (vt["window_b"], vt["window_b_per_day"], vt["fired_b"]) == (21, 42, True)
-    assert volume_trigger(late21[:20], FLIP, _at(25))["fired_b"] is False
+    assert (vt["window_a"], vt["last_24h"]) == (21, 21)
+    assert (vt["window_b"], vt["window_b_per_day"], vt["look"]) == (21, 42, True)
+    assert volume_trigger(late21[:20], FLIP, _at(25))["look"] is False
 
 
 def test_window_boundaries_are_half_open() -> None:
@@ -80,10 +111,10 @@ def test_window_boundaries_are_half_open() -> None:
 
 
 def test_trigger_does_not_wait_for_the_24h_to_finish() -> None:
-    """A flood is a flood in real time: 41 sends inside the first 6h fire
-    at 6h, with the 24h still incomplete."""
+    """A flood is a flood in real time: 41 sends inside the first 6h are a
+    look at 6h, with the 24h still incomplete."""
     vt = volume_trigger([_at(i * 0.1) for i in range(41)], FLIP, _at(6))
-    assert vt["fired_a"] is True
+    assert vt["look"] is True
     assert vt["complete"] is False
     assert vt["elapsed_h"] == 6.0
 
@@ -359,3 +390,201 @@ def test_a_closed_gate_cannot_CAMOUFLAGE_a_bar_that_is_too_tight() -> None:
     """
     assert low_side_reading(decisions=2700, cleared=2, baseline=20, regime=2, sent=0) == "BAR"
     assert low_side_reading(decisions=2700, cleared=2, baseline=20, regime=0, sent=2) == "BAR"
+
+
+def _kline(host: str, sym: str, tf: str, limit: int) -> str:
+    path = "fapi/v1" if host == "fapi" else "api/v3"
+    return (f"2026-12-11 06:57:40,1 INFO httpx: HTTP Request: GET https://{host}.binance.com/{path}/"
+            f'klines?symbol={sym}&interval={tf}&limit={limit} "HTTP/1.1 200 OK"')
+
+
+def test_the_interval_is_read_off_the_REQUEST_and_one_left_on_1h_shows() -> None:
+    """Per-worker evidence: the URL that left the process, not the setting.
+
+    ETH seeds 15m and SOL seeds 1h, so both intervals appear, one each. The
+    two polls are one symbol on 15m. limit=80 is the scanner and limit=3 the
+    validator: neither is a live worker, so neither may be counted.
+    """
+    got = fetch_log_summary([
+        _kline("api", "ETHUSDT", "15m", 504), _kline("api", "SOLUSDT", "1h", 504),
+        _kline("fapi", "XMRUSDT", "15m", 504),
+        _kline("fapi", "XMRUSDT", "15m", 2), _kline("fapi", "XMRUSDT", "15m", 2),
+        _kline("api", "ADAUSDT", "1h", 80), _kline("fapi", "XMRUSDT", "15m", 3),
+        "ws_keepalive: starting ETH/USDT/15m (established_top20)",
+    ])
+    assert got["seeds"] == {"spot 15m": 1, "spot 1h": 1, "futures 15m": 1}
+    assert got["polls"] == {"15m": 2}
+    assert got["poll_symbols"] == {"15m": 1}
+
+
+def test_a_SECOND_singleton_seed_is_counted_not_deduplicated() -> None:
+    """Two BTC tasks seed twice. A set would hide exactly what this is for."""
+    got = fetch_log_summary([_kline("api", "BTCUSDT", "15m", 504)] * 2)
+    assert got["singleton_seeds"] == {"spot 15m": 2}
+    assert got["seed_symbols"] == {"spot 15m": 1}
+
+
+def test_sockets_are_counted_by_REMOTE_port_and_only_when_established() -> None:
+    """9443 = 0x24E3. One worker task is one socket.
+
+    Of the five rows: two are established to :9443; one is to :443; one is
+    LOCAL :9443 (a server, not a stream); one to :9443 is TIME_WAIT (06).
+    """
+    rows = """  sl  local_address rem_address   st tx_queue
+   0: 0A00000A:C001 0B00000B:24E3 01 00000000
+   1: 0A00000A:C002 0B00000B:24E3 01 00000000
+   2: 0A00000A:C003 0B00000B:01BB 01 00000000
+   3: 0A00000A:24E3 0B00000B:C004 01 00000000
+   4: 0A00000A:C005 0B00000B:24E3 06 00000000
+"""
+    assert established_to(rows, 9443) == 2
+
+
+def test_only_an_OFF_hour_bar_is_evidence_of_a_15m_worker() -> None:
+    """A :00 bar is what a 1h subscription writes too, so it proves nothing.
+
+    BTC belongs to the singleton even though its cohort tag says
+    established_top20 -- counted under keepalive it would hide a singleton
+    still on 1h behind 40 healthy symbols.
+    """
+    at = lambda m: datetime(2026, 12, 11, 7, m, tzinfo=timezone.utc)  # noqa: E731
+    got = off_hour_writers([
+        ("ETH/USDT", "established_top20", at(15)), ("SOL/USDT", "liquidity_added_spot", at(0)),
+        ("XMR/USDT", "futures_poll", at(30)), ("BTC/USDT", "established_top20", at(45)),
+    ])
+    assert got == {"keepalive": {"ETH/USDT"}, "futures_poll": {"XMR/USDT"},
+                   "BTC singleton": {"BTC/USDT"}}
+
+
+def test_no_query_leaves_asyncpg_to_guess_a_parameter_from_an_interval() -> None:
+    """`:f - interval '12 hours'` makes asyncpg type :f AS an interval, and
+    Postgres then refuses `timestamptz >= interval`. The first read after the
+    flip died on exactly this: the query only ran once the lane had flipped.
+    """
+    src = Path(lane_readback.__file__).read_text(encoding="utf-8")
+    assert re.findall(r":\w+\s*[-+]\s*interval", src) == []
+
+
+def test_every_query_runs_in_EVERY_lane_state() -> None:
+    """A query guarded by the lane state is first executed on the day it is
+    needed. No execute() may sit under an `if flip_at` / `if revert_at`.
+    """
+    src = Path(lane_readback.__file__).read_text(encoding="utf-8").splitlines()
+    guarded: list[str] = []
+    for i, line in enumerate(src):
+        m = re.match(r"( *)if (flip_at|revert_at) is not None:", line)
+        if not m:
+            continue
+        for body in src[i + 1:]:
+            if body.strip() and len(body) - len(body.lstrip()) <= len(m[1]):
+                break
+            if ".execute(" in body:
+                guarded.append(f"line {i + 1}: {line.strip()}")
+    assert guarded == []
+
+
+def _hours(*missing: int) -> list[tuple[datetime, int, int]]:
+    return [(FLIP + timedelta(hours=i), 50, m) for i, m in enumerate(missing)]
+
+
+def test_mtf_coverage_counts_over_EVERY_hour_not_the_newest_few() -> None:
+    """The wedge lasts hours to days. One blind hour at the START of a 30h
+    window must still be reported at the end of it."""
+    cov = mtf_coverage(_hours(50, *[0] * 29))
+    assert (cov["n"], cov["missing"]) == (1500, 50)
+    assert cov["covered"] == 1450 / 1500
+    assert cov["bad_hours"] == [(FLIP, 50, 50)]
+
+
+def test_a_degraded_window_says_so_WITH_the_cards_it_let_through() -> None:
+    note = mtf_coverage_note(mtf_coverage(_hours(0, 20)), ungated=3, sent=7)
+    assert note.startswith("!! DEGRADED")
+    assert "80.0% (20 of 100" in note
+    assert "3 of 7 cards went out with no MTF check" in note
+    assert "12-07 07h 20/50" in note and "12-07 06h" not in note
+
+
+def test_full_coverage_is_stated_not_silent() -> None:
+    note = mtf_coverage_note(mtf_coverage(_hours(0, 0)), ungated=0, sent=4)
+    assert note == ("MTF read coverage 100.0% (0 of 100 directional predictions had none); "
+                    "0 of 4 cards sent without one")
+
+
+def test_no_predictions_is_not_reported_as_full_coverage() -> None:
+    assert mtf_coverage([])["covered"] is None
+    assert "100" not in mtf_coverage_note(mtf_coverage([]), ungated=0, sent=0)
+
+
+def test_the_hourly_mtf_query_carries_no_LIMIT() -> None:
+    """It used to stop at 12 hours, so a 24h read could not see a blind
+    hour older than that."""
+    src = Path(lane_readback.__file__).read_text(encoding="utf-8")
+    q = src[src.index("mtf_by_hour = "):src.index("cov = mtf_coverage(")]
+    assert "LIMIT" not in q
+
+
+def test_a_fleet_refresh_C3_has_not_seen_yet_is_not_a_revert() -> None:
+    """The heartbeat's own format. Parsed with the docker parser it returns
+    None, and the guard would never once have applied."""
+    snap = datetime(2026, 12, 11, 7, 49, tzinfo=timezone.utc)
+    assert c3_predates_fleet("2026-12-11T07:48:04+00:00", snap) is True
+    assert c3_predates_fleet("2026-12-11T07:53:04+00:00", snap) is False
+
+
+def test_the_race_excuse_never_covers_what_it_cannot_read() -> None:
+    snap = datetime(2026, 12, 11, 7, 49, tzinfo=timezone.utc)
+    assert c3_predates_fleet(None, snap) is False
+    assert c3_predates_fleet("garbage", snap) is False
+    assert c3_predates_fleet("2026-12-11T07:48:04", snap) is False
+    assert c3_predates_fleet("2026-12-11T07:48:04+00:00", None) is False
+
+
+# --- [4]: one reason per state (2026-12-12) ----------------------------------
+# At 09:3xZ 12-12 the probe printed "inside its 1200s boot grace" while its own
+# heartbeat line said suppressed=False, evaluated=50. C3 had looked at
+# 09:24:57Z; the fleet snapshot was written at 09:26:09Z. That is the race
+# c3_predates_fleet excuses, and it was being reported as a different state.
+_SNAP = datetime(2026, 12, 12, 9, 26, 9, tzinfo=timezone.utc)
+
+
+def _c3(**kw: object) -> dict:
+    v: dict = {"lane": "15m", "suppressed": False, "boot_grace_s": 1200, "expected": 50,
+               "expected_timeframes": ["15m"], "evaluated_at": "2026-12-12T09:24:57+00:00"}
+    v.update(kw)
+    return v
+
+
+def test_a_C3_that_looked_before_the_snapshot_is_NOT_called_boot_grace() -> None:
+    match, label, line = c3_reading(_c3(), 47, _SNAP)
+    assert match is None
+    assert "boot grace" not in label and "boot grace" not in line
+    assert "before the newest fleet snapshot" in label
+    assert "09:24:57" in line and "09:26:09" in line
+
+
+def test_boot_grace_is_still_called_boot_grace() -> None:
+    match, label, line = c3_reading(_c3(suppressed=True, expected=None), 47, _SNAP)
+    assert match is None
+    assert label == "in boot grace"
+    assert "1200s boot grace" in line
+
+
+def test_a_view_newer_than_the_snapshot_is_compared() -> None:
+    after = "2026-12-12T09:29:57+00:00"
+    assert c3_reading(_c3(evaluated_at=after, expected=47), 47, _SNAP)[:2] == (True, "MATCH")
+    assert c3_reading(_c3(evaluated_at=after, expected=50), 47, _SNAP)[:2] == (False, "MISMATCH")
+    wrong_tf = _c3(evaluated_at=after, expected=47, expected_timeframes=["1h"])
+    assert c3_reading(wrong_tf, 47, _SNAP)[:2] == (False, "MISMATCH")
+
+
+def test_boot_grace_wins_over_the_race_when_both_hold() -> None:
+    """Suppressed means C3 computed nothing, whatever the timestamps say."""
+    assert c3_reading(_c3(suppressed=True), 47, _SNAP)[1] == "in boot grace"
+
+
+def test_section_4_and_the_summary_row_both_take_their_words_from_c3_reading() -> None:
+    src = Path(lane_readback.__file__).read_text(encoding="utf-8")
+    body = src[src.index("async def main"):]
+    assert "c3_reading(" in body
+    assert "'in boot grace' if c3_match is None" not in body
+    assert "inside its {c3v.get('boot_grace_s')}s boot grace" not in body
