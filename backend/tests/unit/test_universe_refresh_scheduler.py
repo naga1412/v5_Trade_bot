@@ -157,8 +157,7 @@ async def test_cycle_heartbeats_twice_start_then_completion(session_factory) -> 
     cold-start speedup, for every warm 6-hourly refresh) -- the same
     silent-worker shape as the symbol_allowlist_refresh sleep-first bug
     from July. This asserts record_heartbeat is called TWICE during one
-    cycle: once at the start (status='ok', details={'sweep':
-    'in_progress'}), once at completion (the existing entries/
+    cycle: once at the start (status='in_progress'), once at completion (the existing entries/
     cohort_counts heartbeat, unchanged) -- and that the start call
     happens strictly BEFORE refresh_live_fleet_universe is awaited, via
     a shared call_order list both mocks append to."""
@@ -187,12 +186,11 @@ async def test_cycle_heartbeats_twice_start_then_completion(session_factory) -> 
 
     assert count == 1
     assert hb_mock.await_count == 2
-    assert call_order == ["heartbeat:ok", "refresh", "heartbeat:ok"]
+    assert call_order == ["heartbeat:in_progress", "refresh", "heartbeat:ok"]
 
     first_call, second_call = hb_mock.call_args_list
     assert first_call.args[1] == WORKER_NAME
-    assert first_call.kwargs.get("status") == "ok"
-    assert first_call.kwargs["details"] == {"sweep": "in_progress"}
+    assert first_call.kwargs.get("status") == "in_progress"
 
     assert second_call.args[1] == WORKER_NAME
     assert second_call.kwargs.get("status") == "ok"

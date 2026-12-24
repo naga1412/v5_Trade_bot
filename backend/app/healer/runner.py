@@ -10,10 +10,9 @@ diffs against yesterday's baseline, since it's a full field/layer/trap/
 endpoint liveness sweep rather than a targeted anomaly check — see its
 own module docstring.
 
-The critical-severity finding from any detector fans out to
-:func:`app.ops.alert_routing.alert_admin` at severity='critical' so the
-operator's phone lights up. Non-critical findings are structured-log
-only + persist to ``healer_findings`` for the healer-status probe.
+Critical and warning findings go to the operator's phone through
+:func:`app.ops.alert_routing.alert_admin`. Every finding, "info" included, is
+logged and written to ``healer_findings`` for the healer-status probe.
 """
 from __future__ import annotations
 
@@ -24,6 +23,7 @@ from collections.abc import Awaitable, Callable
 
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from app.healer.audit_run_detector import detect_audit_overdue
 from app.healer.detectors import (
     c3_running_view,
     detect_blocked_rate_anomaly,
@@ -34,6 +34,7 @@ from app.healer.detectors import (
 )
 from app.healer.findings import HealerFinding, record_finding
 from app.healer.mtf_health_detector import detect_mtf_health
+from app.healer.regime_change_detector import detect_regime_change
 from app.healer.system_truth_detector import detect_system_truth
 from app.ops.alert_routing import alert_admin
 from app.ops.heartbeat import record_heartbeat
@@ -71,12 +72,19 @@ _DETECTORS: tuple[tuple[str, Detector], ...] = (
     # C7: the MTF check losing its data, which otherwise looks like a quiet
     # market because a card that cannot be checked is withheld.
     ("C7_mtf_health", detect_mtf_health),
+    # C8: the market regime has changed and stayed changed, so the score bar
+    # was chosen for a market that is no longer here.
+    ("C8_regime_change", detect_regime_change),
+    # C9: no nightly audit has finished lately. The backend was killed partway
+    # through it on six nights in December and nothing said so.
+    ("C9_audit_overdue", detect_audit_overdue),
 )
 
 
-# Critical pages not yet delivered, tried again every tick: a page Telegram
-# refused was otherwise gone, and the detector that raised it thinks it spoke.
-_undelivered: deque[str] = deque(maxlen=20)
+# Pages not yet delivered, as (severity, text), tried again every tick: a page
+# Telegram refused was otherwise gone, and the detector that raised it thinks
+# it spoke.
+_undelivered: deque[tuple[str, str]] = deque(maxlen=20)
 
 # Consecutive crashes per detector. A crashed detector is watching nothing, so
 # it pages on the 2nd in a row, then every 6 hours (72 ticks).
@@ -98,7 +106,7 @@ async def _deliver_pages() -> None:
     refused = 0
     for page in list(_undelivered):
         try:
-            delivered = await alert_admin(page, level="critical")
+            delivered = await alert_admin(page[1], level=page[0])
         except Exception as e:  # noqa: BLE001
             log.warning("healer: alert_admin raised: %s", e)
             delivered = False
@@ -129,10 +137,8 @@ async def run_one_tick(
     """One pass over every detector. Returns per-detector finding counts,
     -1 for a detector that crashed.
 
-    Every finding is persisted via :func:`record_finding`. Critical
-    findings additionally fan out to :func:`alert_admin` at
-    severity='critical' — that's the Telegram-first path per the healer
-    Phase 0 alerting policy.
+    Every finding is persisted via :func:`record_finding`, and every one
+    that is not "info" is sent to the operator.
     """
     counts: dict[str, int] = {}
     for label, detector in _DETECTORS:
@@ -157,11 +163,10 @@ async def run_one_tick(
             log.warning(
                 "healer[%s] %s: %s", f.severity, f.detector_name, f.summary,
             )
-            if f.severity == "critical":
+            if f.severity != "info":
                 # Telegram refuses anything over 4,096 characters.
-                _undelivered.append(
-                    f"[HEALER] {f.detector_name}: {f.summary}"[:4000],
-                )
+                page = f"[HEALER] {f.detector_name}: {f.summary}"[:4000]
+                _undelivered.append((f.severity, page))
     await _deliver_pages()
     return counts
 
